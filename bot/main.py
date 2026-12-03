@@ -1,4 +1,4 @@
-import asyncio, base64, logging, os
+import asyncio, base64, logging, os, sys
 from io import BytesIO
 from pathlib import Path
 from datetime import date, timedelta
@@ -6,13 +6,16 @@ from datetime import datetime
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, ChatMemberUpdated
+from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, ChatMemberUpdated,
+                           ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, LinkPreviewOptions)
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from app_models import User, Lesson, BagRule, TelegramChat, ChatAccess, AgentNotification
-from plan import plan_text
+from plan import plan_text, find_route_target, NO_LESSONS_TEXT, DAYS
+from geo import CAMPUSES, campus_point, distance_m, is_in_spb, transport_code, yandex_route_url
+from notifications import is_first_notification_due, local_now
 from message_routing import is_bot_addressed, strip_bot_mention, telegram_plain_text
 
 # При запуске без Docker читаем тот же .env из корня проекта, что и backend (в Docker переменные приходят из compose).
@@ -37,6 +40,12 @@ if not TOKEN or TOKEN in ("replace_me", "your_bot_token"):
 engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800)
 Session = sessionmaker(bind=engine)
 router = Router()
+
+YANDEX_HEADLESS = os.getenv("YANDEX_HEADLESS", "true").strip().lower() not in {"0", "false", "no"}
+ROUTE_TIMEOUT_SECONDS = int(os.getenv("ROUTE_TIMEOUT_SECONDS", "150"))
+ROUTE_STATE_TTL = timedelta(minutes=30)
+ROUTE_STATE: dict[int, dict] = {}  # telegram_id -> {"campus": ключ|None, "point": (lat, lon)|None, "expires": datetime}
+ROUTE_LOCK = asyncio.Lock()  # один браузер за раз
 
 def ensure_user(db, tg_user) -> User:
     user = db.query(User).filter_by(telegram_id=tg_user.id).first()
@@ -65,6 +74,7 @@ async def start(message: Message):
         log.warning("WEBAPP_URL не задан или не https — кнопка Mini App не показывается")
     rows.append([InlineKeyboardButton(text="План на сегодня", callback_data="today"),
                  InlineKeyboardButton(text="План на завтра", callback_data="tomorrow")])
+    rows.append([InlineKeyboardButton(text="🗺 Построить маршрут до пары", callback_data="route_start")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer("Привет! Я StudyPilot — помогу подготовиться к учебному дню.\n\nДобавь расписание и правила рюкзака в Mini App.", reply_markup=keyboard)
 
@@ -76,12 +86,12 @@ async def plan_callback(call: CallbackQuery):
             user = User(telegram_id=call.from_user.id, name=call.from_user.full_name or "Студент")
             db.add(user); db.commit()
         text = plan_text(db, user, call.data)
-    await call.message.answer(text)
+    await call.message.answer(text, reply_markup=route_button())
     await call.answer()
 
 @router.message(Command("help"))
 async def help_cmd(message: Message):
-    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/route — время выхода\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
+    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/route — маршрут до ближайшей пары (Яндекс Карты)\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
 
 @router.message(Command("ai"))
 async def ai_menu(message: Message):
@@ -255,7 +265,7 @@ async def send_plan(message: Message, day: str):
         if not user:
             await message.answer("Сначала нажмите /start.")
             return
-        await message.answer(plan_text(db, user, day))
+        await message.answer(plan_text(db, user, day), reply_markup=route_button())
 
 @router.message(Command("today"))
 async def today(message: Message): await send_plan(message, "today")
@@ -275,18 +285,115 @@ async def windows(message: Message):
         if not user: return await message.answer("Сначала нажмите /start.")
         text = plan_text(db, user, "today")
         await message.answer(text.split("🪟 Окна:",1)[-1].split("\n\n⚠️",1)[0].strip() if "🪟 Окна:" in text else "Свободных окон нет.")
+def route_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🗺 Построить маршрут до пары", callback_data="route_start")]])
+
+def location_keyboard() -> ReplyKeyboardMarkup:
+    # Кнопка запроса геопозиции в Telegram существует только в обычной (reply) клавиатуре; inline-кнопки её запросить не могут.
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📍 Отправить мою геопозицию", request_location=True)]],
+                               resize_keyboard=True, one_time_keyboard=True, input_field_placeholder="Или отправьте точку через 📎 → Геопозиция")
+
+def campus_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=c["name"], callback_data=f"rc:{key}")] for key, c in CAMPUSES.items()])
+
+def route_state(telegram_id: int) -> dict:
+    now = datetime.now()
+    for key in [k for k, v in ROUTE_STATE.items() if v["expires"] < now]: ROUTE_STATE.pop(key, None)
+    state = ROUTE_STATE.setdefault(telegram_id, {"campus": None, "point": None, "expires": now + ROUTE_STATE_TTL})
+    state["expires"] = now + ROUTE_STATE_TTL
+    return state
+
+def run_yandex_parser(point_a, point_b, transport: str) -> str:
+    """Синхронный вызов парсера Яндекс Карт (запускается в потоке). Ошибка импорта = не установлен playwright/папка parcer."""
+    parcer_dir = str(ROOT_DIR / "parcer")
+    if parcer_dir not in sys.path: sys.path.insert(0, parcer_dir)
+    import yandex_route_parser as yrp
+    return yrp.format_route_message(yrp.fetch_route(point_a, point_b, transport, headless=YANDEX_HEADLESS))
+
+async def begin_route(message: Message, telegram_id: int):
+    with Session() as db:
+        user = db.query(User).filter_by(telegram_id=telegram_id).first()
+        if not user: return await message.answer("Сначала нажмите /start.")
+        target = find_route_target(db, user)
+        info = None
+        if target:
+            lesson, key, day = target
+            offset = (day - local_now(user.timezone).date()).days
+            when = "сегодня" if offset == 0 else "завтра" if offset == 1 else DAYS[day.weekday()].lower()
+            info = (key, f"{lesson.subject}, {when} в {lesson.start_time}")
+    state = route_state(telegram_id)
+    if not info:
+        state["campus"], state["point"] = None, None
+        return await message.answer("Не удалось определить корпус по расписанию (нет занятий или корпус не указан). Выберите корпус, до которого строить маршрут:", reply_markup=campus_keyboard())
+    state["campus"], state["point"] = info[0], None
+    await message.answer(f"Ближайшая пара: {info[1]}\nКорпус: {CAMPUSES[info[0]]['name']}\n\nНажмите кнопку ниже, чтобы отправить текущую геопозицию (точка А). Если геопозиция определяется неверно, отправьте точку вручную: 📎 → «Геопозиция» → выберите место на карте.", reply_markup=location_keyboard())
+
+async def run_route(message: Message, telegram_id: int, campus_key: str, point_a):
+    ROUTE_STATE.pop(telegram_id, None)
+    with Session() as db:
+        user = db.query(User).filter_by(telegram_id=telegram_id).first()
+        mode = user.travel_mode if user else "public_transport"
+    code, point_b, name = transport_code(mode), campus_point(campus_key), CAMPUSES[campus_key]["name"]
+    if distance_m(point_a, point_b) < 150:
+        return await message.answer(f"Вы уже рядом с корпусом «{name}» 🙂", reply_markup=ReplyKeyboardRemove())
+    label = "личный транспорт (автомобиль)" if code == "1" else "общественный транспорт"
+    await message.answer(f"⏳ Строю маршрут до корпуса «{name}» ({label}). Это занимает до минуты…", reply_markup=ReplyKeyboardRemove())
+    no_preview = LinkPreviewOptions(is_disabled=True)
+    try:
+        async with ROUTE_LOCK:
+            body = await asyncio.wait_for(asyncio.to_thread(run_yandex_parser, point_a, point_b, code), timeout=ROUTE_TIMEOUT_SECONDS)
+    except ImportError:
+        log.exception("Парсер Яндекс Карт недоступен")
+        return await message.answer("Модуль маршрутов не установлен. Выполните: pip install playwright && playwright install chromium (и убедитесь, что папка parcer лежит рядом с bot).")
+    except Exception:
+        log.exception("Ошибка парсера Яндекс Карт")
+        return await message.answer("Не удалось получить маршрут из Яндекс Карт (сайт мог показать капчу или изменить вёрстку). Откройте маршрут вручную:\n" + yandex_route_url(point_a, point_b, code), link_preview_options=no_preview)
+    await message.answer(f"🗺 Маршрут до корпуса «{name}» — {label}\n\n{body}\n\n📍 Точка А: {point_a[0]:.5f}, {point_a[1]:.5f}. Если она определилась неверно — снова /route и отправьте точку вручную.", link_preview_options=no_preview)
+
 @router.message(Command("route"))
 async def route(message: Message):
-    with Session() as db:
-        user = db.query(User).filter_by(telegram_id=message.from_user.id).first()
-        if not user: return await message.answer("Сначала нажмите /start.")
-        await message.answer("🚶 " + plan_text(db, user, "today").split("🚪 Время выхода:",1)[-1].split("\n",1)[0].strip())
+    if message.chat.type != "private": return await message.answer("Маршрут строится в личном чате с ботом.")
+    await begin_route(message, message.from_user.id)
+
+@router.callback_query(F.data == "route_start")
+async def route_start_callback(call: CallbackQuery):
+    await call.answer()
+    await begin_route(call.message, call.from_user.id)
+
+@router.callback_query(F.data.startswith("rc:"))
+async def route_campus_callback(call: CallbackQuery):
+    await call.answer()
+    key = call.data.split(":", 1)[1]
+    if key not in CAMPUSES: return
+    state = route_state(call.from_user.id)
+    state["campus"] = key
+    if state["point"]: return await run_route(call.message, call.from_user.id, key, state["point"])
+    await call.message.answer(f"Корпус: {CAMPUSES[key]['name']}. Отправьте геопозицию кнопкой ниже или выберите точку вручную: 📎 → «Геопозиция».", reply_markup=location_keyboard())
+
+@router.message(F.chat.type == "private", F.location)
+async def route_location(message: Message):
+    lat, lon = message.location.latitude, message.location.longitude
+    if not is_in_spb(lat, lon):
+        return await message.answer(f"⚠️ Эта геопозиция ({lat:.4f}, {lon:.4f}) находится вне Санкт-Петербурга. Возможно, GPS глушат и точка определилась неправильно.\n\nОтправьте точку самостоятельно: 📎 → «Геопозиция» → выберите нужное место на карте → «Отправить выбранную геопозицию». Либо нажмите кнопку ниже, чтобы определить ещё раз.", reply_markup=location_keyboard())
+    state = route_state(message.from_user.id)
+    state["point"] = (lat, lon)
+    key = state["campus"]
+    if not key:
+        with Session() as db:
+            user = db.query(User).filter_by(telegram_id=message.from_user.id).first()
+            target = find_route_target(db, user) if user else None
+            key = target[1] if target else None
+    if not key:
+        return await message.answer("Геопозицию получил. Выберите корпус, до которого строить маршрут:", reply_markup=campus_keyboard())
+    await run_route(message, message.from_user.id, key, (lat, lon))
+
 @router.message(Command("settings"))
 async def settings_cmd(message: Message):
     with Session() as db:
         user = db.query(User).filter_by(telegram_id=message.from_user.id).first()
         if not user: return await message.answer("Сначала нажмите /start.")
-        await message.answer(f"Путь: {user.travel_minutes} мин.\nСборы: {user.prep_minutes} мин.\nЗапас: {user.buffer_minutes} мин.\nГород/адрес: {user.home_address or 'не задан'}\nИзменить настройки можно в Mini App.")
+        transport = {"public_transport": "общественный", "personal": "личный"}.get(user.travel_mode, "общественный")
+        await message.answer(f"Предпочитаемый транспорт: {transport}\nВремя первого уведомления: {user.first_notification_time or '07:00'}\nСборы: {user.prep_minutes} мин.\nЗапас: {user.buffer_minutes} мин.\nГород/адрес: {user.home_address or 'не задан'}\nИзменить настройки можно в Mini App.")
 
 @router.message()
 async def natural_language(message: Message):
@@ -324,6 +431,31 @@ async def send_due_digests(bot: Bot):
                 if note: note.content, note.sent_at = result["answer"][:4000], datetime.utcnow(); db.commit()
         except Exception: log.exception("Не удалось отправить сводку %s", key)
 
+async def send_first_notifications(bot: Bot):
+    """Раз в день в «Время первого уведомления» (по часовому поясу пользователя) шлёт расписание, рюкзак и окна."""
+    default_tz = os.getenv("DEFAULT_TIMEZONE", "Europe/Moscow")
+    with Session() as db:
+        due = []
+        for u in db.query(User).all():
+            now = local_now(u.timezone, default_tz)
+            if is_first_notification_due(u.first_notification_time, now): due.append((u.id, u.telegram_id, now))
+    for user_id, telegram_id, now in due:
+        key = f"first_plan:{user_id}:{now:%Y-%m-%d}"
+        with Session() as db:
+            if db.query(AgentNotification).filter_by(dedupe_key=key).first(): continue
+            user = db.get(User, user_id)
+            text = plan_text(db, user, "today")
+            if NO_LESSONS_TEXT in text: continue  # в дни без занятий не беспокоим
+            db.add(AgentNotification(user_id=user_id, dedupe_key=key, kind="first_plan", content=text))
+            try: db.commit()
+            except Exception: db.rollback(); continue  # параллельный запуск уже отправил
+        try:
+            await bot.send_message(telegram_id, "🔔 " + text, reply_markup=route_button())
+            with Session() as db:
+                note = db.query(AgentNotification).filter_by(dedupe_key=key).first()
+                if note: note.sent_at = datetime.utcnow(); db.commit()
+        except Exception: log.exception("Не удалось отправить первое уведомление %s", key)
+
 async def run_maintenance():
     try: await backend_post("/internal/maintenance", {})
     except Exception: log.exception("Ошибка очистки данных по сроку хранения")
@@ -352,6 +484,7 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=False)  # иначе polling конфликтует с установленным webhook
     scheduler = AsyncIOScheduler(timezone=os.getenv("DEFAULT_TIMEZONE", "Europe/Moscow"))
     scheduler.add_job(send_due_digests, "cron", minute=5, args=[bot], id="agent_digests", max_instances=1, coalesce=True)
+    scheduler.add_job(send_first_notifications, "cron", minute="*", args=[bot], id="first_notifications", max_instances=1, coalesce=True)
     scheduler.add_job(run_analysis, "interval", seconds=max(30, int(os.getenv("AI_BATCH_MAX_WAIT_SECONDS", "90"))), args=[bot], id="agent_batch_analysis", max_instances=1, coalesce=True)
     scheduler.add_job(run_maintenance, "cron", hour=3, minute=20, id="agent_retention", max_instances=1, coalesce=True)
     scheduler.start()

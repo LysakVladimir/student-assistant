@@ -18,7 +18,7 @@ Telegram Mini App ── FastAPI ── AI Runtime/Router ── Polza.ai (OpenA
 - Внешние API имеют таймауты; сбой погоды не должен ломать расписание.
 
 ## Основные таблицы
-- `users`: Telegram ID, имя, часовой пояс, адрес/город, параметры дороги.
+- `users`: Telegram ID, имя, часовой пояс, адрес/город, параметры дороги, предпочитаемый транспорт (`travel_mode`: `public_transport` / `personal`), время первого уведомления (`first_notification_time`, ЧЧ:ММ).
 - `lessons`: предмет, тип, день недели, время, аудитория, корпус, чётность недели.
 - `bag_rules`: условие применения и список вещей.
 # Telegram AI-agent (2026-11-22)

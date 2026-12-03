@@ -14,7 +14,8 @@ class User(Base):
     travel_minutes: Mapped[int] = mapped_column(Integer, default=35)
     prep_minutes: Mapped[int] = mapped_column(Integer, default=20)
     buffer_minutes: Mapped[int] = mapped_column(Integer, default=10)
-    travel_mode: Mapped[str] = mapped_column(String(30), default="public_transport")
+    travel_mode: Mapped[str] = mapped_column(String(30), default="public_transport")  # public_transport | personal
+    first_notification_time: Mapped[str] = mapped_column(String(5), default="07:00", server_default="07:00")  # HH:MM, локальное время пользователя
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     lessons: Mapped[list["Lesson"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     bag_rules: Mapped[list["BagRule"]] = relationship(back_populates="user", cascade="all, delete-orphan")

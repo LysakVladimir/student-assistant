@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Literal
 
 LessonType = Literal["lecture", "seminar", "lab", "physical", "exam", "other"]
+TravelMode = Literal["public_transport", "personal"]  # общественный / личный транспорт
 
 class UserPatch(BaseModel):
     name: str | None = None
@@ -12,7 +13,18 @@ class UserPatch(BaseModel):
     travel_minutes: int | None = Field(default=None, ge=0, le=300)
     prep_minutes: int | None = Field(default=None, ge=0, le=180)
     buffer_minutes: int | None = Field(default=None, ge=0, le=120)
-    travel_mode: str | None = None
+    travel_mode: TravelMode | None = None
+    first_notification_time: str | None = None
+
+    @field_validator("first_notification_time")
+    @classmethod
+    def valid_hhmm(cls, v):
+        if v is None:
+            return v
+        v = v.strip()
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v):
+            raise ValueError("Время первого уведомления укажите в формате ЧЧ:ММ, например 07:30")
+        return v
 
     @field_validator("home_address")
     @classmethod

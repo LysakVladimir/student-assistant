@@ -626,6 +626,46 @@ def parse_route(page, route_url: str, transport: str) -> tuple[str, str]:
 
     return duration, transport_description
 
+@dataclass
+class RouteResult:
+    duration: str
+    description: str
+    url: str
+
+
+def fetch_route(
+    point_a: tuple[float, float],
+    point_b: tuple[float, float],
+    transport: str,
+    headless: bool = True,
+) -> RouteResult:
+    """Неинтерактивный вызов для бота: координаты (широта, долгота) -> результат парсинга.
+
+    transport: "1" — автомобиль, "2" — общественный транспорт.
+    Синхронная функция (Playwright sync API): из asyncio вызывайте через asyncio.to_thread.
+    """
+    route_url = generate_route_url(point_a, point_b, transport)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless)
+        context = browser.new_context(locale="ru-RU", viewport={"width": 1440, "height": 1000})
+        try:
+            page = context.new_page()
+            duration, description = parse_route(page, route_url, transport)
+            return RouteResult(duration=duration, description=description, url=route_url)
+        finally:
+            context.close()
+            browser.close()
+
+
+def format_route_message(result: RouteResult) -> str:
+    """Текст ответа парсера в том же виде, что печатает консольная версия."""
+    return (
+        f"Твой маршрут займет {result.duration}.\n"
+        f"Включает в себя: {result.description}.\n\n"
+        f"Ссылка на маршрут: {result.url}"
+    )
+
+
 def main() -> int:
     print("=== Парсер маршрутов Яндекс Карт ===")
     print("Для работы потребуется установленный Chromium от Playwright.\n")

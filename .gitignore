@@ -29,6 +29,7 @@ coverage/
 *_dump.txt
 data/
 parcer/yandex_debug
+yandex_debug/
 
 # Logs, generated exports and confidential chat/API diagnostics
 *.log

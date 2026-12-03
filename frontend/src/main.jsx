@@ -94,9 +94,10 @@ function App(){
   </section>}
   {tab==='settings'&&<section><h2>Личный кабинет</h2>{me&&<form onSubmit={saveMe} className="panel">
     <label>Имя<input value={me.name} onChange={e=>setMe({...me,name:e.target.value})}/></label><label>Город (на русском языке)<input value={me.home_address} onChange={e=>setMe({...me,home_address:e.target.value})} placeholder="Например, Санкт-Петербург"/></label><label>Корпус вуза<input value={me.campus_name} onChange={e=>setMe({...me,campus_name:e.target.value})}/></label>
-    <div className="two"><label>Время пути, мин.<input type="number" min="0" max="300" value={me.travel_minutes} onChange={e=>setMe({...me,travel_minutes:+e.target.value})}/></label><label>Сборы, мин.<input type="number" min="0" max="180" value={me.prep_minutes} onChange={e=>setMe({...me,prep_minutes:+e.target.value})}/></label></div>
+    <label>Предпочитаемый вид транспорта<select value={me.travel_mode||'public_transport'} onChange={e=>setMe({...me,travel_mode:e.target.value})}><option value="public_transport">Общественный транспорт</option><option value="personal">Личный транспорт</option></select></label>
+    <div className="two"><label>Время первого уведомления<input type="time" required value={me.first_notification_time||'07:00'} onChange={e=>setMe({...me,first_notification_time:e.target.value})}/></label><label>Сборы, мин.<input type="number" min="0" max="180" value={me.prep_minutes} onChange={e=>setMe({...me,prep_minutes:+e.target.value})}/></label></div>
     <label>Запас времени, мин.<input type="number" min="0" max="120" value={me.buffer_minutes} onChange={e=>setMe({...me,buffer_minutes:+e.target.value})}/></label><button className="primary">Сохранить настройки</button></form>}
-    <div className="hint">Погода загружается из Open-Meteo по городу, указанному на русском языке. Реальные пробки и транспорт пока не подключены.</div>
+    <div className="hint">Погода загружается из Open-Meteo по городу, указанному на русском языке. Реальные пробки и транспорт пока не подключены. В «Время первого уведомления» бот каждый день присылает расписание, рюкзак и окна (в дни без занятий — молчит).</div>
   </section>}
   <footer>StudyPilot · MVP курсового проекта</footer>
  </main>

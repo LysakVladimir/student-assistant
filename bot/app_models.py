@@ -14,6 +14,7 @@ class User(Base):
     prep_minutes: Mapped[int]=mapped_column(Integer, default=20)
     buffer_minutes: Mapped[int]=mapped_column(Integer, default=10)
     travel_mode: Mapped[str]=mapped_column(String(30), default="public_transport")
+    first_notification_time: Mapped[str]=mapped_column(String(5), default="07:00", server_default="07:00")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 class Lesson(Base):
     __tablename__="lessons"

@@ -28,7 +28,7 @@ def health():
 
 @app.get("/api/me")
 def get_me(user: User = Depends(current_user)):
-    return {k: getattr(user, k) for k in ["telegram_id","name","timezone","home_address","campus_name","travel_minutes","prep_minutes","buffer_minutes","travel_mode"]}
+    return {k: getattr(user, k) for k in ["telegram_id","name","timezone","home_address","campus_name","travel_minutes","prep_minutes","buffer_minutes","travel_mode","first_notification_time"]}
 
 @app.patch("/api/me")
 def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Depends(current_user)):

@@ -1,7 +1,10 @@
 import os
 from datetime import date, timedelta, datetime
 from app_models import Lesson, BagRule
+from geo import first_with_campus
+from notifications import local_now
 TYPES={"lecture":"лекция","seminar":"семинар","lab":"лабораторная","physical":"физкультура","exam":"экзамен","other":"занятие"}
+NO_LESSONS_TEXT="Занятий в расписании нет."
 DAYS=["Понедельник","Вторник","Среда","Четверг","Пятница","Суббота","Воскресенье"]
 
 def week_parity(on: date) -> str:
@@ -24,7 +27,7 @@ def plan_text(db, user, day="today"):
     lessons=[l for l in rows if l.week_parity in ("both", parity)]
     lines=[f"📅 План на {DAYS[target.weekday()]}, {target:%d.%m} ({'нечётная' if parity=='odd' else 'чётная'} неделя)"]
     if not lessons:
-        lines.append("Занятий в расписании нет.")
+        lines.append(NO_LESSONS_TEXT)
     else:
         for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room}")
     bag=set()
@@ -46,3 +49,20 @@ def plan_text(db, user, day="today"):
         leave=(start-timedelta(minutes=user.travel_minutes+user.prep_minutes+user.buffer_minutes)).strftime("%H:%M")
         lines += ["",f"🚪 Время выхода: {leave}","", "⚠️ Расчёт основан на заданном времени пути, без реальных данных о пробках."]
     return "\n".join(lines)
+
+
+def find_route_target(db, user, days_ahead=7):
+    """Ближайшая пара с определимым корпусом: (занятие, ключ корпуса, дата) или None.
+
+    Сегодня учитываются только ещё не начавшиеся пары; дальше — первые пары следующих дней.
+    """
+    now=local_now(user.timezone)
+    for offset in range(days_ahead+1):
+        target=now.date()+timedelta(days=offset)
+        parity=week_parity(target)
+        rows=db.query(Lesson).filter_by(user_id=user.id, weekday=target.weekday(), active=True).order_by(Lesson.start_time).all()
+        lessons=[l for l in rows if l.week_parity in ("both", parity)]
+        if offset==0: lessons=[l for l in lessons if l.start_time>=now.strftime("%H:%M")]
+        found=first_with_campus(lessons)
+        if found: return found[0], found[1], target
+    return None
