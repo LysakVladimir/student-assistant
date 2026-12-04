@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from bot.geo import (CAMPUSES, campus_point, distance_m, first_with_campus, is_in_spb, resolve_campus,
-                     transport_code, yandex_route_url)
+                     transport_code)
 
 
 @pytest.mark.parametrize("text,key", [
@@ -42,9 +42,7 @@ def test_spb_check():
 def test_distance_and_transport_and_url():
     assert distance_m(campus_point("lensoveta"), campus_point("gastello")) == pytest.approx(246, abs=5)
     assert transport_code("personal") == "1" and transport_code("public_transport") == "2" and transport_code(None) == "2"
-    url = yandex_route_url((59.9, 30.3), (59.93, 30.29), "2")
-    assert "mode=routes" in url and "rtt=mt" in url and "59.9%2C30.3~59.93%2C30.29" in url
-    assert "rtt=auto" in yandex_route_url((59.9, 30.3), (59.93, 30.29), "1")
+
 
 
 def test_first_with_campus_skips_lessons_without_building():

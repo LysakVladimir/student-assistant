@@ -49,7 +49,7 @@ function App(){
  async function addRule(e){e.preventDefault();try{await request('/api/bag-rules',{method:'POST',body:JSON.stringify(rule)});setRule({...rule,items:''});refresh();}catch(e){setErr(e.message)}}
  async function parseSchedule(e){e&&e.preventDefault();setParsing(true);setErr('');try{const g=parseGroup.trim();console.log('[parseSchedule] started, group=',g);if(!g)throw new Error('Введите номер группы');const res=await request('/api/lessons/parse',{method:'POST',body:JSON.stringify({group_name:g})});console.log('[parseSchedule] response=',res);setErr('Расписание группы '+g+' спарсено: '+res.count+' занятий'+(res.count===0?' (занятия не найдены — проверьте номер группы)' :''));setParseGroup('');refresh();}catch(e){console.error('[parseSchedule] error=',e);setErr(e.message)}finally{setParsing(false)}}
  async function remove(path){try{await request(path,{method:'DELETE'});refresh()}catch(e){setErr(e.message)}}
- async function saveMe(e){e.preventDefault();try{if(/[A-Za-z]/.test(me.home_address||''))throw new Error('Введите город на русском языке, например: Санкт-Петербург');await request('/api/me',{method:'PATCH',body:JSON.stringify(me)});setErr('Настройки сохранены');}catch(e){setErr(e.message)}}
+ async function saveMe(e){e.preventDefault();try{if(/[A-Za-z]/.test(me.home_address||''))throw new Error('Введите город на русском языке, например: Санкт-Петербург');const result=await request('/api/me',{method:'PATCH',body:JSON.stringify(me)});setErr(result.routes_updated?'Настройки сохранены. Время до корпусов обновлено.':'Настройки сохранены');setMe(await request('/api/me'));}catch(e){setErr(e.message)}}
  return <main>
   <header><div className="logo">🎓 StudyPilot</div><div className="sub">Твой учебный день под контролем</div></header>
   <nav>{[['plan','План'],['schedule','Расписание'],['weather','Погода'],['bag','Рюкзак'],['agent','AI'],['settings','Настройки']].map(([id,label])=><button className={tab===id?'active':''} onClick={()=>setTab(id)} key={id}>{label}</button>)}</nav>
@@ -93,13 +93,13 @@ function App(){
     <h3>Мониторинг</h3><form className="panel" onSubmit={addMonitor}><label>О чём сообщить<input value={monitorText} onChange={e=>setMonitorText(e.target.value)} placeholder="перенос экзамена" required/></label><button className="primary">Добавить правило</button></form>{monitors.map(m=><article key={m.id}><span>{m.query}</span><small>Пауза между уведомлениями: {m.cooldown_minutes} мин.</small><button className="delete" onClick={async()=>{await remove('/api/agent/monitors/'+m.id);loadAgent()}}>Отключить</button></article>)}
   </section>}
   {tab==='settings'&&<section><h2>Личный кабинет</h2>{me&&<form onSubmit={saveMe} className="panel">
-    <label>Имя<input value={me.name} onChange={e=>setMe({...me,name:e.target.value})}/></label><label>Город (на русском языке)<input value={me.home_address} onChange={e=>setMe({...me,home_address:e.target.value})} placeholder="Например, Санкт-Петербург"/></label><label>Корпус вуза<input value={me.campus_name} onChange={e=>setMe({...me,campus_name:e.target.value})}/></label>
+    <label>Имя<input value={me.name} onChange={e=>setMe({...me,name:e.target.value})}/></label><label>Домашний адрес<input value={me.home_address} onChange={e=>setMe({...me,home_address:e.target.value})} placeholder="Санкт-Петербург, ул. ..., дом ..."/></label>
     <label>Предпочитаемый вид транспорта<select value={me.travel_mode||'public_transport'} onChange={e=>setMe({...me,travel_mode:e.target.value})}><option value="public_transport">Общественный транспорт</option><option value="personal">Личный транспорт</option></select></label>
     <div className="two"><label>Время первого уведомления<input type="time" required value={me.first_notification_time||'07:00'} onChange={e=>setMe({...me,first_notification_time:e.target.value})}/></label><label>Сборы, мин.<input type="number" min="0" max="180" value={me.prep_minutes} onChange={e=>setMe({...me,prep_minutes:+e.target.value})}/></label></div>
     <label>Запас времени, мин.<input type="number" min="0" max="120" value={me.buffer_minutes} onChange={e=>setMe({...me,buffer_minutes:+e.target.value})}/></label><button className="primary">Сохранить настройки</button></form>}
-    <div className="hint">Погода загружается из Open-Meteo по городу, указанному на русском языке. Реальные пробки и транспорт пока не подключены. В «Время первого уведомления» бот каждый день присылает расписание, рюкзак и окна (в дни без занятий — молчит).</div>
+    <div className="hint">Погода загружается из Open-Meteo по адресу. Предполагаемое время до корпусов пересчитывается при изменении адреса или транспорта. В «Время первого уведомления» бот каждый день присылает расписание, рюкзак и окна (в дни без занятий — молчит).</div>
   </section>}
-  <footer>StudyPilot · MVP курсового проекта</footer>
+  <footer>StudyPilot · MVP курсового проекта · Маршруты: <a href="https://www.geoapify.com/" target="_blank" rel="noreferrer">Geoapify</a> / <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a></footer>
  </main>
 }
 createRoot(document.getElementById('root')).render(<App/>);

@@ -20,8 +20,8 @@ def week_parity(on: date) -> str:
     weeks = ((on - timedelta(days=on.weekday())) - (ref - timedelta(days=ref.weekday()))).days // 7
     return "odd" if weeks % 2 == 0 else "even"
 
-def plan_text(db, user, day="today"):
-    target=date.today()+(timedelta(days=1) if day=="tomorrow" else timedelta())
+def plan_text(db, user, day="today", target_date=None, include_departure=True):
+    target=target_date or (date.today()+(timedelta(days=1) if day=="tomorrow" else timedelta()))
     parity=week_parity(target)
     rows=db.query(Lesson).filter_by(user_id=user.id, weekday=target.weekday(), active=True).order_by(Lesson.start_time).all()
     lessons=[l for l in rows if l.week_parity in ("both", parity)]
@@ -29,7 +29,7 @@ def plan_text(db, user, day="today"):
     if not lessons:
         lines.append(NO_LESSONS_TEXT)
     else:
-        for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room}")
+        for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room} {l.campus}")
     bag=set()
     for r in db.query(BagRule).filter_by(user_id=user.id, enabled=True).all():
         if r.match_type=="always" or any((r.match_type=="type" and l.lesson_type==r.match_value) or (r.match_type=="keyword" and r.match_value.lower() in l.subject.lower()) for l in lessons):
@@ -44,7 +44,7 @@ def plan_text(db, user, day="today"):
         mins=int((datetime.strptime(b.start_time,"%H:%M")-datetime.strptime(a.end_time,"%H:%M")).total_seconds()/60)
         if mins>=40: windows.append(f"{a.end_time}–{b.start_time} ({mins} мин.)")
     lines += ["", "🪟 Окна:", "• "+("\n• ".join(windows) if windows else "не обнаружены")]
-    if lessons:
+    if lessons and include_departure:
         start=datetime.strptime(lessons[0].start_time,"%H:%M")
         leave=(start-timedelta(minutes=user.travel_minutes+user.prep_minutes+user.buffer_minutes)).strftime("%H:%M")
         lines += ["",f"🚪 Время выхода: {leave}","", "⚠️ Расчёт основан на заданном времени пути, без реальных данных о пробках."]
