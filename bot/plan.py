@@ -1,7 +1,8 @@
 import os
 from datetime import date, timedelta, datetime
-from app_models import Lesson, BagRule
-from geo import first_with_campus
+from app_models import Lesson, BagRule, EstimatedRoute
+from geo import first_with_campus, resolve_campus
+from route_service import format_travel_time
 from notifications import local_now
 TYPES={"lecture":"лекция","seminar":"семинар","lab":"лабораторная","physical":"физкультура","exam":"экзамен","other":"занятие"}
 NO_LESSONS_TEXT="Занятий в расписании нет."
@@ -20,8 +21,17 @@ def week_parity(on: date) -> str:
     weeks = ((on - timedelta(days=on.weekday())) - (ref - timedelta(days=ref.weekday()))).days // 7
     return "odd" if weeks % 2 == 0 else "even"
 
-def plan_text(db, user, day="today"):
-    target=date.today()+(timedelta(days=1) if day=="tomorrow" else timedelta())
+TRAVEL_NOTE="Ориентировочное время в пути: {time} Актуальное время может отличаться."
+
+def estimated_minutes(db, user, campus_key):
+    """Время в пути до корпуса, сохранённое при смене домашнего адреса (None — нет данных или адрес/транспорт уже другие)."""
+    row=db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
+    if row and row.provider=="Geoapify" and row.address==user.home_address and row.travel_mode==user.travel_mode:
+        return row.minutes
+    return None
+
+def plan_text(db, user, day="today", target_date=None, include_departure=True):
+    target=target_date or (date.today()+(timedelta(days=1) if day=="tomorrow" else timedelta()))
     parity=week_parity(target)
     rows=db.query(Lesson).filter_by(user_id=user.id, weekday=target.weekday(), active=True).order_by(Lesson.start_time).all()
     lessons=[l for l in rows if l.week_parity in ("both", parity)]
@@ -29,7 +39,7 @@ def plan_text(db, user, day="today"):
     if not lessons:
         lines.append(NO_LESSONS_TEXT)
     else:
-        for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room}")
+        for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room} {l.campus}")
     bag=set()
     for r in db.query(BagRule).filter_by(user_id=user.id, enabled=True).all():
         if r.match_type=="always" or any((r.match_type=="type" and l.lesson_type==r.match_value) or (r.match_type=="keyword" and r.match_value.lower() in l.subject.lower()) for l in lessons):
@@ -44,10 +54,19 @@ def plan_text(db, user, day="today"):
         mins=int((datetime.strptime(b.start_time,"%H:%M")-datetime.strptime(a.end_time,"%H:%M")).total_seconds()/60)
         if mins>=40: windows.append(f"{a.end_time}–{b.start_time} ({mins} мин.)")
     lines += ["", "🪟 Окна:", "• "+("\n• ".join(windows) if windows else "не обнаружены")]
-    if lessons:
-        start=datetime.strptime(lessons[0].start_time,"%H:%M")
-        leave=(start-timedelta(minutes=user.travel_minutes+user.prep_minutes+user.buffer_minutes)).strftime("%H:%M")
-        lines += ["",f"🚪 Время выхода: {leave}","", "⚠️ Расчёт основан на заданном времени пути, без реальных данных о пробках."]
+    if lessons and include_departure:
+        first=lessons[0]
+        start=datetime.strptime(first.start_time,"%H:%M")
+        campus_key=resolve_campus(first.room, first.campus)
+        estimate=estimated_minutes(db, user, campus_key) if campus_key else None
+        travel=estimate if estimate is not None else user.travel_minutes
+        #leave=(start-timedelta(minutes=travel+user.prep_minutes+user.buffer_minutes)).strftime("%H:%M")
+        leave = (start - timedelta(minutes=travel + user.buffer_minutes)).strftime("%H:%M")
+        lines += ["",f"🚪 Время выхода: {leave}",""]
+        if estimate is not None:
+            lines.append(TRAVEL_NOTE.format(time=format_travel_time(estimate)))
+        else:
+            lines.append(f"⚠️ Время в пути до корпуса не рассчитано (укажите домашний адрес с номером дома в настройках). Использовано значение по умолчанию: {format_travel_time(user.travel_minutes)}")
     return "\n".join(lines)
 
 

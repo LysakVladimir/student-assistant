@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy import Integer, BigInteger, String, Boolean, DateTime, ForeignKey, Text, UniqueConstraint
+from sqlalchemy import Integer, BigInteger, String, Boolean, DateTime, ForeignKey, Text, UniqueConstraint, Float
 class Base(DeclarativeBase): pass
 class User(Base):
     __tablename__="users"
@@ -16,6 +16,19 @@ class User(Base):
     travel_mode: Mapped[str]=mapped_column(String(30), default="public_transport")
     first_notification_time: Mapped[str]=mapped_column(String(5), default="07:00", server_default="07:00")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+class EstimatedRoute(Base):
+    __tablename__ = "estimated_routes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    campus_key: Mapped[str] = mapped_column(String(40))
+    minutes: Mapped[int] = mapped_column(Integer)
+    home_lat: Mapped[float] = mapped_column(Float)
+    home_lon: Mapped[float] = mapped_column(Float)
+    address: Mapped[str] = mapped_column(String(255))
+    travel_mode: Mapped[str] = mapped_column(String(30))
+    provider: Mapped[str] = mapped_column(String(30), default="Geoapify")
+    calculated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
 class Lesson(Base):
     __tablename__="lessons"
     id: Mapped[int]=mapped_column(Integer, primary_key=True)

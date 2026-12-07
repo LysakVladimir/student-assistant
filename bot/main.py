@@ -2,7 +2,7 @@ import asyncio, base64, logging, os, sys
 from io import BytesIO
 from pathlib import Path
 from datetime import date, timedelta
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import CommandStart, Command
@@ -12,14 +12,18 @@ import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from app_models import User, Lesson, BagRule, TelegramChat, ChatAccess, AgentNotification
-from plan import plan_text, find_route_target, NO_LESSONS_TEXT, DAYS
-from geo import CAMPUSES, campus_point, distance_m, is_in_spb, transport_code, yandex_route_url
+from app_models import User, Lesson, BagRule, TelegramChat, ChatAccess, AgentNotification, EstimatedRoute
+from plan import plan_text, find_route_target, NO_LESSONS_TEXT, DAYS, estimated_minutes as _estimate
+from geo import CAMPUSES, campus_point, distance_m, is_in_spb, resolve_campus
+from route_service import RouteUnavailable, route_minutes, format_travel_time
 from notifications import is_first_notification_due, local_now
+from notification_schedule import first_lesson, first_due, second_due, leave_time, is_due, format_first, format_second, user_zone
 from message_routing import is_bot_addressed, strip_bot_mention, telegram_plain_text
 
 # При запуске без Docker читаем тот же .env из корня проекта, что и backend (в Docker переменные приходят из compose).
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if not (ROOT_DIR / "parcer").exists():
+    ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -41,9 +45,9 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800)
 Session = sessionmaker(bind=engine)
 router = Router()
 
-YANDEX_HEADLESS = os.getenv("YANDEX_HEADLESS", "true").strip().lower() not in {"0", "false", "no"}
 ROUTE_TIMEOUT_SECONDS = int(os.getenv("ROUTE_TIMEOUT_SECONDS", "150"))
 ROUTE_STATE_TTL = timedelta(minutes=30)
+RECENT_LOCATIONS: dict[int, tuple[tuple[float, float], datetime]] = {}
 ROUTE_STATE: dict[int, dict] = {}  # telegram_id -> {"campus": ключ|None, "point": (lat, lon)|None, "expires": datetime}
 ROUTE_LOCK = asyncio.Lock()  # один браузер за раз
 
@@ -91,7 +95,7 @@ async def plan_callback(call: CallbackQuery):
 
 @router.message(Command("help"))
 async def help_cmd(message: Message):
-    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/route — маршрут до ближайшей пары (Яндекс Карты)\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
+    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/route — маршрут до ближайшей пары (Geoapify)\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
 
 @router.message(Command("ai"))
 async def ai_menu(message: Message):
@@ -303,13 +307,6 @@ def route_state(telegram_id: int) -> dict:
     state["expires"] = now + ROUTE_STATE_TTL
     return state
 
-def run_yandex_parser(point_a, point_b, transport: str) -> str:
-    """Синхронный вызов парсера Яндекс Карт (запускается в потоке). Ошибка импорта = не установлен playwright/папка parcer."""
-    parcer_dir = str(ROOT_DIR / "parcer")
-    if parcer_dir not in sys.path: sys.path.insert(0, parcer_dir)
-    import yandex_route_parser as yrp
-    return yrp.format_route_message(yrp.fetch_route(point_a, point_b, transport, headless=YANDEX_HEADLESS))
-
 async def begin_route(message: Message, telegram_id: int):
     with Session() as db:
         user = db.query(User).filter_by(telegram_id=telegram_id).first()
@@ -333,22 +330,18 @@ async def run_route(message: Message, telegram_id: int, campus_key: str, point_a
     with Session() as db:
         user = db.query(User).filter_by(telegram_id=telegram_id).first()
         mode = user.travel_mode if user else "public_transport"
-    code, point_b, name = transport_code(mode), campus_point(campus_key), CAMPUSES[campus_key]["name"]
+    point_b, name = campus_point(campus_key), CAMPUSES[campus_key]["name"]
     if distance_m(point_a, point_b) < 150:
-        return await message.answer(f"Вы уже рядом с корпусом «{name}» 🙂", reply_markup=ReplyKeyboardRemove())
-    label = "личный транспорт (автомобиль)" if code == "1" else "общественный транспорт"
-    await message.answer(f"⏳ Строю маршрут до корпуса «{name}» ({label}). Это занимает до минуты…", reply_markup=ReplyKeyboardRemove())
-    no_preview = LinkPreviewOptions(is_disabled=True)
+        return await message.answer(f"Вы уже рядом с корпусом «{name}»", reply_markup=ReplyKeyboardRemove())
+    label = "автомобиль" if mode == "personal" else "общественный транспорт"
+    await message.answer(f"Строю маршрут до корпуса «{name}» ({label})…", reply_markup=ReplyKeyboardRemove())
     try:
         async with ROUTE_LOCK:
-            body = await asyncio.wait_for(asyncio.to_thread(run_yandex_parser, point_a, point_b, code), timeout=ROUTE_TIMEOUT_SECONDS)
-    except ImportError:
-        log.exception("Парсер Яндекс Карт недоступен")
-        return await message.answer("Модуль маршрутов не установлен. Выполните: pip install playwright && playwright install chromium (и убедитесь, что папка parcer лежит рядом с bot).")
-    except Exception:
-        log.exception("Ошибка парсера Яндекс Карт")
-        return await message.answer("Не удалось получить маршрут из Яндекс Карт (сайт мог показать капчу или изменить вёрстку). Откройте маршрут вручную:\n" + yandex_route_url(point_a, point_b, code), link_preview_options=no_preview)
-    await message.answer(f"🗺 Маршрут до корпуса «{name}» — {label}\n\n{body}\n\n📍 Точка А: {point_a[0]:.5f}, {point_a[1]:.5f}. Если она определилась неверно — снова /route и отправьте точку вручную.", link_preview_options=no_preview)
+            minutes = await asyncio.wait_for(asyncio.to_thread(route_minutes, point_a, point_b, mode), timeout=ROUTE_TIMEOUT_SECONDS)
+    except (RouteUnavailable, asyncio.TimeoutError) as exc:
+        log.warning("Geoapify route unavailable: %s", type(exc).__name__)
+        return await message.answer("Не удалось рассчитать маршрут для выбранного транспорта. Проверьте геопозицию или попробуйте позже.")
+    await message.answer(f"🗺 Маршрут до корпуса «{name}» ({label})\nВремя в пути: {format_travel_time(minutes)}\n\nРассчитано сейчас от вашей геопозиции, а не взято из сохранённой оценки. Источник: Geoapify / OpenStreetMap.", reply_markup=ReplyKeyboardRemove())
 
 @router.message(Command("route"))
 async def route(message: Message):
@@ -375,6 +368,7 @@ async def route_location(message: Message):
     lat, lon = message.location.latitude, message.location.longitude
     if not is_in_spb(lat, lon):
         return await message.answer(f"⚠️ Эта геопозиция ({lat:.4f}, {lon:.4f}) находится вне Санкт-Петербурга. Возможно, GPS глушат и точка определилась неправильно.\n\nОтправьте точку самостоятельно: 📎 → «Геопозиция» → выберите нужное место на карте → «Отправить выбранную геопозицию». Либо нажмите кнопку ниже, чтобы определить ещё раз.", reply_markup=location_keyboard())
+    RECENT_LOCATIONS[message.from_user.id] = ((lat, lon), datetime.utcnow())
     state = route_state(message.from_user.id)
     state["point"] = (lat, lon)
     key = state["campus"]
@@ -386,6 +380,39 @@ async def route_location(message: Message):
     if not key:
         return await message.answer("Геопозицию получил. Выберите корпус, до которого строить маршрут:", reply_markup=campus_keyboard())
     await run_route(message, message.from_user.id, key, (lat, lon))
+
+@router.message(Command("study_test"))
+async def study_test(message: Message):
+    """Admin-only preview to the admin's own chat; never writes delivery ledger."""
+    if message.chat.type != "private" or not AI_ADMIN_TELEGRAM_ID or message.from_user.id != AI_ADMIN_TELEGRAM_ID:
+        return await message.answer("Команда недоступна.")
+    kind = (message.text or "").split(maxsplit=1)[-1]
+    markup = None
+    if kind not in {"first", "second"}:
+        return await message.answer("Используйте /study_test first или /study_test second")
+    with Session() as db:
+        user = db.query(User).filter_by(telegram_id=message.from_user.id).first()
+        if not user:
+            return await message.answer("Профиль не найден.")
+        day = local_now(user.timezone).date()
+        lesson = first_lesson(db, user, day)
+        if not lesson:
+            return await message.answer("Сегодня занятий нет; тестовое уведомление не сформировано.")
+        campus_key = resolve_campus(lesson.room, lesson.campus)
+        estimate = _estimate(db, user, campus_key) if campus_key else None
+        if kind == "first":
+            text = plan_text(db, user, target_date=day, include_departure=False)
+            if campus_key:
+                text = format_first(text, lesson, CAMPUSES[campus_key]["name"], estimate, user)
+        else:
+            due = second_due(lesson, estimate, user.buffer_minutes, user.prep_minutes, day, user.timezone) if estimate is not None else None
+            if due is None:
+                return await message.answer("Нет сохранённого предполагаемого маршрута до корпуса первой пары.")
+            leave = leave_time(lesson, estimate, user.buffer_minutes, day, user.timezone)
+            text = format_second(lesson, CAMPUSES[campus_key]["name"], estimate, leave)
+            route_state(user.telegram_id).update(campus=campus_key, point=None)  # геолокация в ответ строит маршрут до этого корпуса
+            markup = location_keyboard()
+    await message.answer("ТЕСТ (не влияет на планировщик)\n" + text, reply_markup=markup)
 
 @router.message(Command("settings"))
 async def settings_cmd(message: Message):
@@ -431,30 +458,71 @@ async def send_due_digests(bot: Bot):
                 if note: note.content, note.sent_at = result["answer"][:4000], datetime.utcnow(); db.commit()
         except Exception: log.exception("Не удалось отправить сводку %s", key)
 
-async def send_first_notifications(bot: Bot):
-    """Раз в день в «Время первого уведомления» (по часовому поясу пользователя) шлёт расписание, рюкзак и окна."""
-    default_tz = os.getenv("DEFAULT_TIMEZONE", "Europe/Moscow")
+def _claim_notification(db, user_id, key, kind, content):
+    if db.query(AgentNotification).filter_by(dedupe_key=key).first():
+        return False
+    db.add(AgentNotification(user_id=user_id, dedupe_key=key, kind=kind, content=content))
+    try:
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        return False
+
+
+async def send_study_notifications(bot: Bot, now_utc=None):
+    """Rebuild today's due times from MySQL each tick; persistent dedupe survives restart."""
+    from datetime import timezone
+    now_utc = now_utc or datetime.now(timezone.utc)
+    for telegram_id, (_, received) in list(RECENT_LOCATIONS.items()):
+        if datetime.utcnow() - received > timedelta(minutes=15):
+            RECENT_LOCATIONS.pop(telegram_id, None)
     with Session() as db:
-        due = []
-        for u in db.query(User).all():
-            now = local_now(u.timezone, default_tz)
-            if is_first_notification_due(u.first_notification_time, now): due.append((u.id, u.telegram_id, now))
-    for user_id, telegram_id, now in due:
-        key = f"first_plan:{user_id}:{now:%Y-%m-%d}"
+        user_ids = [row.id for row in db.query(User.id).all()]
+    for user_id in user_ids:
         with Session() as db:
-            if db.query(AgentNotification).filter_by(dedupe_key=key).first(): continue
             user = db.get(User, user_id)
-            text = plan_text(db, user, "today")
-            if NO_LESSONS_TEXT in text: continue  # в дни без занятий не беспокоим
-            db.add(AgentNotification(user_id=user_id, dedupe_key=key, kind="first_plan", content=text))
-            try: db.commit()
-            except Exception: db.rollback(); continue  # параллельный запуск уже отправил
-        try:
-            await bot.send_message(telegram_id, "🔔 " + text, reply_markup=route_button())
-            with Session() as db:
-                note = db.query(AgentNotification).filter_by(dedupe_key=key).first()
-                if note: note.sent_at = datetime.utcnow(); db.commit()
-        except Exception: log.exception("Не удалось отправить первое уведомление %s", key)
+            local_day = now_utc.astimezone(user_zone(user.timezone)).date()
+            for day in (local_day, local_day + timedelta(days=1)):
+                lesson = first_lesson(db, user, day)
+                if lesson is None:
+                    continue
+                campus_key = resolve_campus(lesson.room, lesson.campus)
+                estimate = _estimate(db, user, campus_key) if campus_key else None
+                if day == local_day and is_due(first_due(user, day), now_utc):
+                    text = plan_text(db, user, target_date=day, include_departure=False)
+                    if campus_key:
+                        text = format_first(text, lesson, CAMPUSES[campus_key]["name"], estimate, user)
+                    else:
+                        text += "\n\nКорпус первой пары не определён; предварительное время дороги недоступно."
+                    key = f"first_plan:{user.id}:{day.isoformat()}"
+                    if _claim_notification(db, user.id, key, "study_first", text):
+                        try:
+                            await bot.send_message(user.telegram_id, text, reply_markup=location_keyboard())
+                            note = db.query(AgentNotification).filter_by(dedupe_key=key).first()
+                            note.sent_at = datetime.utcnow(); db.commit()
+                        except Exception:
+                            log.exception("First study notification failed for user %s", user.id)
+                if not campus_key or estimate is None:
+                    continue
+                due = second_due(lesson, estimate, user.buffer_minutes, user.prep_minutes, day, user.timezone)
+                if due is None:
+                    continue
+                if not is_due(due, now_utc):
+                    continue
+                key = f"study:second:{user.id}:{day.isoformat()}"
+                if db.query(AgentNotification).filter_by(dedupe_key=key).first():
+                    continue
+                leave = leave_time(lesson, estimate, user.buffer_minutes, day, user.timezone)
+                text = format_second(lesson, CAMPUSES[campus_key]["name"], estimate, leave)
+                if _claim_notification(db, user.id, key, "study_second", text):
+                    try:
+                        route_state(user.telegram_id).update(campus=campus_key, point=None)  # геолокация в ответ строит маршрут до этого корпуса
+                        await bot.send_message(user.telegram_id, text, reply_markup=location_keyboard())
+                        note = db.query(AgentNotification).filter_by(dedupe_key=key).first()
+                        note.sent_at = datetime.utcnow(); db.commit()
+                    except Exception:
+                        log.exception("Second study notification failed for user %s", user.id)
 
 async def run_maintenance():
     try: await backend_post("/internal/maintenance", {})
@@ -484,7 +552,7 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=False)  # иначе polling конфликтует с установленным webhook
     scheduler = AsyncIOScheduler(timezone=os.getenv("DEFAULT_TIMEZONE", "Europe/Moscow"))
     scheduler.add_job(send_due_digests, "cron", minute=5, args=[bot], id="agent_digests", max_instances=1, coalesce=True)
-    scheduler.add_job(send_first_notifications, "cron", minute="*", args=[bot], id="first_notifications", max_instances=1, coalesce=True)
+    scheduler.add_job(send_study_notifications, "cron", minute="*", args=[bot], id="study_notifications", max_instances=1, coalesce=True)
     scheduler.add_job(run_analysis, "interval", seconds=max(30, int(os.getenv("AI_BATCH_MAX_WAIT_SECONDS", "90"))), args=[bot], id="agent_batch_analysis", max_instances=1, coalesce=True)
     scheduler.add_job(run_maintenance, "cron", hour=3, minute=20, id="agent_retention", max_instances=1, coalesce=True)
     scheduler.start()

@@ -92,6 +92,8 @@ def _plan_reply(db: Session, user: User, message: str) -> dict:
         answer = "Свободные окна: " + ("; ".join(f'{w["from"]}–{w["to"]} ({w["minutes"]} мин.)' for w in plan["windows"]) if plan["windows"] else "не обнаружены.")
     elif any(x in low for x in ("выйти", "маршрут", "опозд", "дорог")):
         answer = f'Рекомендованное время выхода: {plan["departure_time"]}.' if plan["departure_time"] else "На выбранный день занятия не добавлены."
+        if plan["departure_time"] and plan.get("travel_text"):
+            answer += "\n" + plan["travel_text"]
     else:
         lesson_lines = []
         for item in plan["lessons"]:
@@ -99,6 +101,8 @@ def _plan_reply(db: Session, user: User, message: str) -> dict:
             lesson_lines.append(f'{item["start"]}–{item["end"]} — {item["subject"]} ({item["type_label"]})' + (f' — {place}' if place else ''))
         answer = f'План на {plan["weekday"].lower()}: {len(plan["lessons"])} занятий.'
         answer += "\n" + "\n".join(lesson_lines) if lesson_lines else " Занятий нет."
+        if plan["departure_time"] and plan.get("travel_text"):
+            answer += f'\nРекомендованное время выхода: {plan["departure_time"]}.\n{plan["travel_text"]}'
     return {"answer": answer, "used_llm": False, "tools": ["get_plan"]}
 
 

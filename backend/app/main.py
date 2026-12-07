@@ -4,10 +4,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from .db import get_db
 from .migrations import apply_migrations
-from .models import (User, Lesson, BagRule, TelegramChat, ChatAccess, ChatAISetting, ChatMessage, MemoryFact,
+from .models import (EstimatedRoute, User, Lesson, BagRule, TelegramChat, ChatAccess, ChatAISetting, ChatMessage, MemoryFact,
                      MonitorRule, AIUserSetting, AIProviderState, AnalysisQueue, AttachmentPayload, LLMCallLog)
 from .schemas import UserPatch, LessonIn, BagRuleIn, LessonParseIn, ChatSettingsIn, MonitorRuleIn, AgentChatIn, AISettingsIn
 from .config import settings
+from route_service import RouteUnavailable, estimate_all
 from .security import current_user
 from .services import build_plan, save_guap_schedule, current_week_parity, get_weather_forecast
 from .agent import agent_reply
@@ -32,11 +33,45 @@ def get_me(user: User = Depends(current_user)):
 
 @app.patch("/api/me")
 def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    for key, value in payload.model_dump(exclude_unset=True).items():
-        setattr(user, key, value)
-    db.commit()
+    changes = payload.model_dump(exclude_unset=True)
+    new_address = changes.get("home_address", user.home_address)
+    new_mode = changes.get("travel_mode", user.travel_mode)
+    if "home_address" in changes and not new_address and new_address != user.home_address:
+        raise HTTPException(422, "Укажите домашний адрес с номером дома")
+    recalculate = bool(new_address) and (new_address != user.home_address or new_mode != user.travel_mode)
+    if not recalculate and new_address and ("home_address" in changes or "travel_mode" in changes):
+        previous = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
+        recalculate = bool(previous) and any(row.provider != "Geoapify" for row in previous)
+    if recalculate:
+        try:
+            point, estimates = estimate_all(new_address, new_mode)
+        except RouteUnavailable as exc:
+            raise HTTPException(422, str(exc)) from exc
+    try:
+        for key, value in changes.items():
+            setattr(user, key, value)
+        if recalculate:
+            for campus_key, minutes in estimates.items():
+                row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
+                if row is None:
+                    row = EstimatedRoute(user_id=user.id, campus_key=campus_key)
+                    db.add(row)
+                row.minutes, row.home_lat, row.home_lon = minutes, point[0], point[1]
+                row.address, row.travel_mode, row.provider = new_address, new_mode, "Geoapify"
+                row.calculated_at = datetime.utcnow()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(user)
-    return {"ok": True}
+    return {"ok": True, "routes_updated": recalculate}
+
+
+@app.get("/api/me/estimated-routes")
+def get_estimated_routes(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    rows = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
+    return [{"campus_key": row.campus_key, "minutes": row.minutes, "address": row.address,
+             "travel_mode": row.travel_mode, "source": row.provider} for row in rows]
 
 @app.get("/api/lessons")
 def get_lessons(db: Session = Depends(get_db), user: User = Depends(current_user)):

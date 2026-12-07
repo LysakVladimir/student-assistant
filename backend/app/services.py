@@ -2,9 +2,10 @@ import logging
 from datetime import date, datetime, timedelta
 import httpx
 from sqlalchemy.orm import Session
-from .models import Lesson, BagRule, User
+from .models import Lesson, BagRule, User, EstimatedRoute
 from .config import settings
 import requests
+from route_service import format_travel_time
 from bs4 import BeautifulSoup
 import json
 import re
@@ -81,6 +82,7 @@ async def get_weather(user: User, at: datetime | None = None) -> dict:
     # MVP: only works when a home address has been geocoded in a future iteration.
     # Open-Meteo geocoding by free text avoids requiring an API key.
     query = user.home_address.strip()
+    query = query[:query.find(',')]
     if not query:
         return {"available": False, "message": "Укажите город или адрес в настройках, чтобы получать погоду."}
     try:
@@ -192,22 +194,42 @@ async def get_weather_forecast(user: User) -> dict:
         "hours": hours, "days": days,
     }
 
+TRAVEL_NOTE = "Ориентировочное время в пути: {time} Актуальное время может отличаться."
+
+def estimated_travel_minutes(db: Session, user: User, lesson) -> int | None:
+    """Сохранённое при смене домашнего адреса время в пути до корпуса этой пары (None — нет данных или они устарели)."""
+    from campus_catalog import resolve_campus
+    key = resolve_campus(getattr(lesson, "room", ""), getattr(lesson, "campus", ""))
+    if not key:
+        return None
+    row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=key).first()
+    if row and row.provider == "Geoapify" and row.address == user.home_address and row.travel_mode == user.travel_mode:
+        return row.minutes
+    return None
+
 def build_plan(db: Session, user: User, day: date) -> dict:
     lessons = lessons_for_date(db, user, day)
     windows = find_windows(lessons)
     bag = bag_items(db, user, lessons)
     first = lessons[0] if lessons else None
     departure = None
+    travel_minutes, travel_estimated = user.travel_minutes, False
     if first:
+        estimate = estimated_travel_minutes(db, user, first)
+        if estimate is not None:
+            travel_minutes, travel_estimated = estimate, True
         start = datetime.combine(day, datetime.strptime(first.start_time, "%H:%M").time())
-        departure = (start - timedelta(minutes=user.travel_minutes + user.prep_minutes + user.buffer_minutes)).strftime("%H:%M")
+        #departure = (start - timedelta(minutes=travel_minutes + user.prep_minutes + user.buffer_minutes)).strftime("%H:%M")
+        departure = (start - timedelta(minutes=travel_minutes + user.buffer_minutes)).strftime(
+            "%H:%M")
     return {
         "date": day.isoformat(), "weekday": WEEKDAYS_RU[day.weekday()],
         "lessons": [{"id": l.id, "subject": l.subject, "type": l.lesson_type, "type_label": TYPE_RU.get(l.lesson_type, "занятие"),
                      "start": l.start_time, "end": l.end_time, "room": l.room, "campus": l.campus, "notes": l.notes} for l in lessons],
         "windows": windows, "bag": bag, "first_lesson": first.start_time if first else None,
-        "departure_time": departure, "travel_minutes": user.travel_minutes,
-        "disclaimer": "Время выхода рассчитано по заданной длительности пути; пробки и фактический транспорт не подключены."
+        "departure_time": departure, "travel_minutes": travel_minutes, "travel_estimated": travel_estimated,
+        "travel_text": TRAVEL_NOTE.format(time=format_travel_time(travel_minutes)) if travel_estimated else None,
+        "disclaimer": "Время выхода рассчитано по ориентировочному времени в пути до корпуса; пробки и фактический транспорт не учитываются."
     }
 
 

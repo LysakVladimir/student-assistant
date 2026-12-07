@@ -20,6 +20,20 @@ class User(Base):
     lessons: Mapped[list["Lesson"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     bag_rules: Mapped[list["BagRule"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
+class EstimatedRoute(Base):
+    __tablename__ = "estimated_routes"
+    __table_args__ = (UniqueConstraint("user_id", "campus_key", name="uq_estimated_route_user_campus"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    campus_key: Mapped[str] = mapped_column(String(40))
+    minutes: Mapped[int] = mapped_column(Integer)
+    home_lat: Mapped[float] = mapped_column(Float)
+    home_lon: Mapped[float] = mapped_column(Float)
+    address: Mapped[str] = mapped_column(String(255))
+    travel_mode: Mapped[str] = mapped_column(String(30))
+    provider: Mapped[str] = mapped_column(String(30), default="Geoapify", server_default="Geoapify")
+    calculated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
 class Lesson(Base):
     __tablename__ = "lessons"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

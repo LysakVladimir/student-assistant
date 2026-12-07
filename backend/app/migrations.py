@@ -6,7 +6,7 @@ from sqlalchemy import inspect, text
 
 from .db import Base, engine
 
-SCHEMA_VERSION = "2026_12_03_transport_first_notification_v3"
+SCHEMA_VERSION = "2026_12_04_geoapify_routes_v2"
 
 
 def _ensure_user_settings_columns() -> None:
@@ -27,6 +27,11 @@ def apply_migrations() -> None:
         return
     # SQLAlchemy emits dialect-correct CREATE TABLE IF NOT EXISTS statements.
     Base.metadata.create_all(bind=engine)
-    _ensure_user_settings_columns()
+    if not exists:
+        _ensure_user_settings_columns()
+        route_columns = {c["name"] for c in inspect(engine).get_columns("estimated_routes")}
+        if "provider" not in route_columns:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE estimated_routes ADD COLUMN provider VARCHAR(30) NOT NULL DEFAULT 'legacy'"))
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO schema_migrations (version) VALUES (:version)"), {"version": SCHEMA_VERSION})
