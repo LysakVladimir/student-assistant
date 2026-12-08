@@ -74,6 +74,8 @@ def test_city_must_be_in_russian():
     assert UserPatch(home_address="").home_address == ""
     with pytest.raises(ValidationError):
         UserPatch(home_address="Moscow")
+    # латиница в улице и номере дома допустима, запрещена только в названии города
+    assert UserPatch(home_address="Санкт-Петербург, ул. Типанова, д. 5A").home_address.endswith("5A")
 
 
 def test_weather_forecast_parsing(monkeypatch):

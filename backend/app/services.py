@@ -4,6 +4,7 @@ import httpx
 from sqlalchemy.orm import Session
 from .models import Lesson, BagRule, User, EstimatedRoute
 from .config import settings
+from .address import extract_city
 import requests
 from route_service import format_travel_time
 from bs4 import BeautifulSoup
@@ -81,8 +82,7 @@ def bag_items(db: Session, user: User, lessons: list[Lesson]) -> list[str]:
 async def get_weather(user: User, at: datetime | None = None) -> dict:
     # MVP: only works when a home address has been geocoded in a future iteration.
     # Open-Meteo geocoding by free text avoids requiring an API key.
-    query = user.home_address.strip()
-    query = query[:query.find(',')]
+    query = extract_city(user.home_address)
     if not query:
         return {"available": False, "message": "Укажите город или адрес в настройках, чтобы получать погоду."}
     try:
@@ -141,9 +141,9 @@ def weather_advice(temp, precipitation, wind, code) -> list[str]:
 
 async def get_weather_forecast(user: User) -> dict:
     """Погода по городу из настроек: сейчас, по часам на ближайшие сутки и на 3 дня. Open-Meteo, ключ не нужен."""
-    query = (user.home_address or "").strip()
+    query = extract_city(user.home_address)  # город — первая часть адреса до запятой
     if not query:
-        return {"available": False, "message": "Укажите город на русском языке в настройках, чтобы увидеть погоду."}
+        return {"available": False, "message": "Укажите домашний адрес в настройках: город первым, затем через запятую улицу и дом."}
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             geo = await client.get("https://geocoding-api.open-meteo.com/v1/search",
@@ -151,7 +151,7 @@ async def get_weather_forecast(user: User) -> dict:
             geo.raise_for_status()
             results = geo.json().get("results") or []
             if not results:
-                return {"available": False, "message": f"Не нашли город «{query}» в России. Проверьте написание (например, «Санкт-Петербург»)."}
+                return {"available": False, "message": f"Не нашли город «{query}» в России. Город должен стоять первым в домашнем адресе, до первой запятой (например: Санкт-Петербург, ул. Типанова, д. 5А)."}
             place = results[0]
             forecast = await client.get("https://api.open-meteo.com/v1/forecast", params={
                 "latitude": place["latitude"], "longitude": place["longitude"], "timezone": user.timezone or "Europe/Moscow",

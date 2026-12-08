@@ -2,6 +2,8 @@ import re
 from pydantic import BaseModel, Field, field_validator
 from typing import Literal
 
+from .address import LATIN_RE, extract_city
+
 LessonType = Literal["lecture", "seminar", "lab", "physical", "exam", "other"]
 TravelMode = Literal["public_transport", "personal"]  # общественный / личный транспорт
 
@@ -30,8 +32,9 @@ class UserPatch(BaseModel):
     @classmethod
     def city_in_russian(cls, v):
         v = (v or "").strip()
-        if v and re.search(r"[A-Za-z]", v):
-            raise ValueError("Введите город на русском языке, например: Санкт-Петербург")
+        # Город (до первой запятой) нужен на русском для поиска погоды; в улице и номере дома латиница допустима («5A», «лит. B»).
+        if v and LATIN_RE.search(extract_city(v)):
+            raise ValueError("Город (до первой запятой) укажите на русском языке, например: Санкт-Петербург, ул. Типанова, д. 5А")
         return v
 
 class LessonIn(BaseModel):

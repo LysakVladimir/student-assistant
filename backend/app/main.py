@@ -31,26 +31,47 @@ def health():
 def get_me(user: User = Depends(current_user)):
     return {k: getattr(user, k) for k in ["telegram_id","name","timezone","home_address","campus_name","travel_minutes","prep_minutes","buffer_minutes","travel_mode","first_notification_time"]}
 
+def route_error_text(exc: Exception) -> str:
+    """Понятное пользователю объяснение, почему не удалось рассчитать время в пути."""
+    text = str(exc).lower()
+    if "api key" in text:
+        return "сервис расчёта маршрутов не настроен (нет ключа Geoapify)"
+    if "limit" in text:
+        return "достигнут лимит запросов к сервису маршрутов, попробуйте позже"
+    if "unavailable" in text:
+        return "сервис маршрутов временно недоступен"
+    if "full home address" in text:
+        return "укажите полный адрес: город, улица, дом (через запятую)"
+    if "not recognized" in text:
+        return "адрес не распознан, проверьте город, улицу и номер дома"
+    if " route " in text:
+        return "для этого адреса не нашлось маршрута выбранным видом транспорта"
+    return "не удалось рассчитать время в пути"
+
+
 @app.patch("/api/me")
 def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Сохраняет настройки. Расчёт времени в пути — отдельный шаг: если он не удался, остальные настройки
+    всё равно сохраняются, а причина возвращается в `routes_error`."""
     changes = payload.model_dump(exclude_unset=True)
     new_address = changes.get("home_address", user.home_address)
     new_mode = changes.get("travel_mode", user.travel_mode)
     if "home_address" in changes and not new_address and new_address != user.home_address:
         raise HTTPException(422, "Укажите домашний адрес с номером дома")
-    recalculate = bool(new_address) and (new_address != user.home_address or new_mode != user.travel_mode)
-    if not recalculate and new_address and ("home_address" in changes or "travel_mode" in changes):
-        previous = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
-        recalculate = bool(previous) and any(row.provider != "Geoapify" for row in previous)
-    if recalculate:
-        try:
-            point, estimates = estimate_all(new_address, new_mode)
-        except RouteUnavailable as exc:
-            raise HTTPException(422, str(exc)) from exc
+    point = estimates = route_error = None
+    if new_address and ("home_address" in changes or "travel_mode" in changes):
+        rows = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
+        fresh = bool(rows) and all(r.provider == "Geoapify" and r.address == new_address and r.travel_mode == new_mode for r in rows)
+        if not fresh:  # нет актуальных расчётов (новый адрес/транспорт, прошлая ошибка, старые данные) — считаем заново
+            try:
+                point, estimates = estimate_all(new_address, new_mode)
+            except RouteUnavailable as exc:
+                logger.warning("Не удалось рассчитать маршруты пользователя %s: %s", user.id, exc)
+                route_error = route_error_text(exc)
     try:
         for key, value in changes.items():
             setattr(user, key, value)
-        if recalculate:
+        if estimates is not None:
             for campus_key, minutes in estimates.items():
                 row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
                 if row is None:
@@ -64,7 +85,7 @@ def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Dep
         db.rollback()
         raise
     db.refresh(user)
-    return {"ok": True, "routes_updated": recalculate}
+    return {"ok": True, "routes_updated": estimates is not None, "routes_error": route_error}
 
 
 @app.get("/api/me/estimated-routes")
@@ -140,7 +161,7 @@ def delete_bag_rule(rule_id: int, db: Session = Depends(get_db), user: User = De
 
 @app.get("/api/weather")
 async def weather(user: User = Depends(current_user)):
-    """Погода по городу из настроек пользователя (город вводится на русском)."""
+    """Погода по городу пользователя: берётся из домашнего адреса (до первой запятой)."""
     return await get_weather_forecast(user)
 
 @app.get("/api/plan")
