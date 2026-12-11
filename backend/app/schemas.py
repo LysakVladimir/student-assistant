@@ -5,7 +5,7 @@ from typing import Literal
 from .address import LATIN_RE, extract_city
 
 LessonType = Literal["lecture", "seminar", "lab", "physical", "exam", "other"]
-TravelMode = Literal["public_transport", "personal"]  # общественный / личный транспорт
+TravelMode = Literal["public_transport", "personal", "walking"]
 
 class UserPatch(BaseModel):
     name: str | None = None
@@ -15,10 +15,13 @@ class UserPatch(BaseModel):
     travel_minutes: int | None = Field(default=None, ge=0, le=300)
     prep_minutes: int | None = Field(default=None, ge=0, le=180)
     buffer_minutes: int | None = Field(default=None, ge=0, le=120)
+    weather_buffer_minutes: int | None = Field(default=None, ge=0, le=60)
     travel_mode: TravelMode | None = None
     first_notification_time: str | None = None
+    evening_reminder_time: str | None = None
+    min_window_minutes: int | None = Field(default=None, ge=10, le=240)
 
-    @field_validator("first_notification_time")
+    @field_validator("first_notification_time", "evening_reminder_time")
     @classmethod
     def valid_hhmm(cls, v):
         if v is None:
@@ -49,6 +52,7 @@ class LessonIn(BaseModel):
     notes: str = ""
 
 class BagRuleIn(BaseModel):
+    enabled: bool = True
     match_type: Literal["always", "type", "keyword"] = "always"
     match_value: str = ""
     items: str = Field(min_length=1, max_length=2000)

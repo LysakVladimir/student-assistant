@@ -1,16 +1,22 @@
 from datetime import date, datetime, timedelta
-from fastapi import FastAPI, Depends, HTTPException, Header
+import hmac
+from fastapi import FastAPI, Depends, HTTPException, Header, Body
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from .db import get_db
 from .migrations import apply_migrations
 from .models import (EstimatedRoute, User, Lesson, BagRule, TelegramChat, ChatAccess, ChatAISetting, ChatMessage, MemoryFact,
-                     MonitorRule, AIUserSetting, AIProviderState, AnalysisQueue, AttachmentPayload, LLMCallLog)
+                     MonitorRule, AIUserSetting, AIProviderState, AnalysisQueue, AttachmentPayload, LLMCallLog,
+                     AgentConversation, AgentNotification, LLMUsage, RouteAttempt, BagTaken, ScheduleSuggestion, UserTaskState)
 from .schemas import UserPatch, LessonIn, BagRuleIn, LessonParseIn, ChatSettingsIn, MonitorRuleIn, AgentChatIn, AISettingsIn
 from .config import settings
 from route_service import RouteUnavailable, estimate_all
+from campus_catalog import CAMPUSES
 from .security import current_user
 from .services import build_plan, save_guap_schedule, current_week_parity, get_weather_forecast
+from .weather_policy import apply_weather
+from .places import find_places
+from .window_routes import refine_windows
 from .agent import agent_reply
 from .memory import accessible_chat_ids, ingest_message, process_analysis_queue, purge_expired, search_messages
 from . import ai_runtime, provider_client
@@ -21,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 apply_migrations()
 app = FastAPI(title="StudyPilot API", version="0.1.0", description="Backend универсального интеллектуального ассистента студента")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in settings.cors_origins.split(",") if x.strip()] if settings.cors_origins else (["*"] if settings.app_environment != "production" else []), allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/health")
 def health():
@@ -29,7 +35,37 @@ def health():
 
 @app.get("/api/me")
 def get_me(user: User = Depends(current_user)):
-    return {k: getattr(user, k) for k in ["telegram_id","name","timezone","home_address","campus_name","travel_minutes","prep_minutes","buffer_minutes","travel_mode","first_notification_time"]}
+    return {k: getattr(user, k) for k in ["telegram_id","name","timezone","home_address","campus_name","travel_minutes","prep_minutes","buffer_minutes","weather_buffer_minutes","travel_mode","first_notification_time","evening_reminder_time","min_window_minutes"]}
+
+
+@app.delete("/api/me/data")
+def delete_my_data(confirm: str = Body(embed=True), db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Explicitly erase this account's records and authored group messages.
+
+    Shared chat settings and messages from other authors remain intact.
+    """
+    if confirm != "DELETE MY DATA":
+        raise HTTPException(400, "Для удаления подтвердите точной фразой DELETE MY DATA")
+    authored_ids = [row[0] for row in db.query(ChatMessage.id).filter_by(author_telegram_id=user.telegram_id).all()]
+    if authored_ids:
+        db.query(ScheduleSuggestion).filter(ScheduleSuggestion.source_message_id.in_(authored_ids)).delete(synchronize_session=False)
+        db.query(MonitorRule).filter(MonitorRule.last_message_id.in_(authored_ids)).update(
+            {MonitorRule.last_message_id: None}, synchronize_session=False)
+        fact_ids = [row[0] for row in db.query(MemoryFact.id).filter(MemoryFact.source_message_id.in_(authored_ids)).all()]
+        if fact_ids:
+            db.query(UserTaskState).filter(UserTaskState.fact_id.in_(fact_ids)).delete(synchronize_session=False)
+            db.query(MemoryFact).filter(MemoryFact.supersedes_id.in_(fact_ids)).update(
+                {MemoryFact.supersedes_id: None}, synchronize_session=False)
+            db.query(MemoryFact).filter(MemoryFact.id.in_(fact_ids)).delete(synchronize_session=False)
+        db.query(AttachmentPayload).filter(AttachmentPayload.message_id.in_(authored_ids)).delete(synchronize_session=False)
+        db.query(AnalysisQueue).filter(AnalysisQueue.message_id.in_(authored_ids)).delete(synchronize_session=False)
+        db.query(ChatMessage).filter(ChatMessage.id.in_(authored_ids)).delete(synchronize_session=False)
+    for model in (EstimatedRoute, RouteAttempt, BagTaken, ScheduleSuggestion, UserTaskState, AgentNotification, AgentConversation, LLMCallLog, LLMUsage,
+                  MonitorRule, AIUserSetting, ChatAccess, BagRule, Lesson):
+        db.query(model).filter(model.user_id == user.id).delete(synchronize_session=False)
+    db.delete(user)
+    db.commit()
+    return {"ok": True}
 
 def route_error_text(exc: Exception) -> str:
     """Понятное пользователю объяснение, почему не удалось рассчитать время в пути."""
@@ -61,25 +97,33 @@ def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Dep
     point = estimates = route_error = None
     if new_address and ("home_address" in changes or "travel_mode" in changes):
         rows = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
-        fresh = bool(rows) and all(r.provider == "Geoapify" and r.address == new_address and r.travel_mode == new_mode for r in rows)
-        if not fresh:  # нет актуальных расчётов (новый адрес/транспорт, прошлая ошибка, старые данные) — считаем заново
-            try:
-                point, estimates = estimate_all(new_address, new_mode)
-            except RouteUnavailable as exc:
-                logger.warning("Не удалось рассчитать маршруты пользователя %s: %s", user.id, exc)
-                route_error = route_error_text(exc)
+        fresh = {r.campus_key for r in rows} == set(CAMPUSES) and all(
+            r.provider == "Geoapify" and r.address == new_address and r.travel_mode == new_mode for r in rows)
+        if not fresh:  # нет актуальных расчётов
+            recent = db.query(RouteAttempt).filter(RouteAttempt.user_id == user.id,
+                RouteAttempt.attempted_at >= datetime.utcnow() - timedelta(hours=1)).count()
+            if recent >= settings.geoapify_user_hourly_limit:
+                route_error = "Достигнут часовой лимит пересчёта маршрутов; попробуйте позже"
+            else:
+                db.add(RouteAttempt(user_id=user.id))
+                try:
+                    point, estimates = estimate_all(new_address, new_mode)
+                except RouteUnavailable as exc:
+                    logger.warning("Не удалось рассчитать маршруты пользователя %s: %s", user.id, route_error_text(exc))
+                    route_error = route_error_text(exc)
     try:
         for key, value in changes.items():
             setattr(user, key, value)
         if estimates is not None:
             for campus_key, minutes in estimates.items():
-                row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
-                if row is None:
-                    row = EstimatedRoute(user_id=user.id, campus_key=campus_key)
-                    db.add(row)
-                row.minutes, row.home_lat, row.home_lon = minutes, point[0], point[1]
-                row.address, row.travel_mode, row.provider = new_address, new_mode, "Geoapify"
-                row.calculated_at = datetime.utcnow()
+                matches = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).all()
+                if not matches:
+                    matches = [EstimatedRoute(user_id=user.id, campus_key=campus_key)]
+                    db.add(matches[0])
+                for row in matches:
+                    row.minutes, row.home_lat, row.home_lon = minutes, point[0], point[1]
+                    row.address, row.travel_mode, row.provider = new_address, new_mode, "Geoapify"
+                    row.calculated_at = datetime.utcnow()
         db.commit()
     except Exception:
         db.rollback()
@@ -90,14 +134,15 @@ def patch_me(payload: UserPatch, db: Session = Depends(get_db), user: User = Dep
 
 @app.get("/api/me/estimated-routes")
 def get_estimated_routes(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    rows = db.query(EstimatedRoute).filter_by(user_id=user.id).all()
+    rows = db.query(EstimatedRoute).filter_by(user_id=user.id).order_by(EstimatedRoute.calculated_at.desc(), EstimatedRoute.id.desc()).all()
+    rows = list({row.campus_key: row for row in reversed(rows)}.values())
     return [{"campus_key": row.campus_key, "minutes": row.minutes, "address": row.address,
              "travel_mode": row.travel_mode, "source": row.provider} for row in rows]
 
 @app.get("/api/lessons")
 def get_lessons(db: Session = Depends(get_db), user: User = Depends(current_user)):
     rows = db.query(Lesson).filter_by(user_id=user.id).order_by(Lesson.weekday, Lesson.start_time).all()
-    return [{"id":x.id,"subject":x.subject,"type":x.lesson_type,"weekday":x.weekday,"start":x.start_time,"end":x.end_time,"room":x.room,"campus":x.campus,"week_parity":x.week_parity,"notes":x.notes} for x in rows]
+    return [{"id":x.id,"subject":x.subject,"type":x.lesson_type,"weekday":x.weekday,"start":x.start_time,"end":x.end_time,"room":x.room,"campus":x.campus,"week_parity":x.week_parity,"notes":x.notes,"manually_edited":x.manually_edited} for x in rows]
 
 @app.post("/api/lessons")
 def add_lesson(payload: LessonIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -105,16 +150,67 @@ def add_lesson(payload: LessonIn, db: Session = Depends(get_db), user: User = De
         raise HTTPException(400, "Время начала должно быть раньше времени окончания")
     row = Lesson(user_id=user.id, subject=payload.subject, lesson_type=payload.lesson_type, weekday=payload.weekday,
                  start_time=payload.start_time, end_time=payload.end_time, room=payload.room, campus=payload.campus,
-                 week_parity=payload.week_parity, notes=payload.notes)
+                 week_parity=payload.week_parity, notes=payload.notes, manually_edited=True)
     db.add(row); db.commit(); db.refresh(row)
     return {"id":row.id,"ok":True}
+
+@app.put("/api/lessons/{lesson_id}")
+def update_lesson(lesson_id: int, payload: LessonIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if payload.start_time >= payload.end_time:
+        raise HTTPException(400, "Время начала должно быть раньше времени окончания")
+    row = db.query(Lesson).filter_by(id=lesson_id, user_id=user.id).first()
+    if row is None:
+        raise HTTPException(404, "Занятие не найдено")
+    for key, value in payload.model_dump().items():
+        setattr(row, key, value)
+    row.manually_edited = True
+    db.commit()
+    return {"ok": True, "id": row.id}
 
 @app.delete("/api/lessons/{lesson_id}")
 def delete_lesson(lesson_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
     row = db.query(Lesson).filter_by(id=lesson_id, user_id=user.id).first()
     if not row: raise HTTPException(404, "Занятие не найдено")
+    db.query(ScheduleSuggestion).filter_by(lesson_id=lesson_id, user_id=user.id).delete()
     db.delete(row); db.commit()
     return {"ok":True}
+
+
+@app.get("/api/schedule-suggestions")
+def get_schedule_suggestions(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    rows = db.query(ScheduleSuggestion).filter_by(user_id=user.id, status="pending").all()
+    return [{"id": row.id, "lesson_id": row.lesson_id, "proposed_room": row.proposed_room,
+             "proposed_start_time": row.proposed_start_time, "proposed_end_time": row.proposed_end_time,
+             "source_message_id": row.source_message_id} for row in rows]
+
+
+@app.post("/api/schedule-suggestions/{suggestion_id}/apply")
+def apply_schedule_suggestion(suggestion_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    row = db.query(ScheduleSuggestion).filter_by(id=suggestion_id, user_id=user.id, status="pending").first()
+    if row is None:
+        raise HTTPException(404, "Предложение не найдено")
+    lesson = db.query(Lesson).filter_by(id=row.lesson_id, user_id=user.id).first()
+    message = db.get(ChatMessage, row.source_message_id)
+    if lesson is None or message is None or not db.query(ChatAccess).filter_by(user_id=user.id, chat_id=message.chat_id, enabled=True).first():
+        raise HTTPException(403, "Нет доступа к источнику или занятию")
+    lesson.room = row.proposed_room
+    if row.proposed_start_time and row.proposed_end_time:
+        lesson.start_time = row.proposed_start_time
+        lesson.end_time = row.proposed_end_time
+    lesson.manually_edited = True
+    row.status = "applied"
+    db.commit()
+    return {"ok": True, "lesson_id": lesson.id}
+
+
+@app.post("/api/schedule-suggestions/{suggestion_id}/dismiss")
+def dismiss_schedule_suggestion(suggestion_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    row = db.query(ScheduleSuggestion).filter_by(id=suggestion_id, user_id=user.id, status="pending").first()
+    if row is None:
+        raise HTTPException(404, "Предложение не найдено")
+    row.status = "dismissed"
+    db.commit()
+    return {"ok": True}
 
 
 @app.get("/api/week-parity")
@@ -148,9 +244,19 @@ def get_bag_rules(db: Session = Depends(get_db), user: User = Depends(current_us
 
 @app.post("/api/bag-rules")
 def add_bag_rule(payload: BagRuleIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    row = BagRule(user_id=user.id, match_type=payload.match_type, match_value=payload.match_value, items=payload.items)
+    row = BagRule(user_id=user.id, match_type=payload.match_type, match_value=payload.match_value, items=payload.items, enabled=payload.enabled)
     db.add(row); db.commit(); db.refresh(row)
     return {"id":row.id,"ok":True}
+
+@app.put("/api/bag-rules/{rule_id}")
+def update_bag_rule(rule_id: int, payload: BagRuleIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    row = db.query(BagRule).filter_by(id=rule_id, user_id=user.id).first()
+    if row is None:
+        raise HTTPException(404, "Rule not found")
+    for key, value in payload.model_dump().items():
+        setattr(row, key, value)
+    db.commit()
+    return {"ok": True, "id": row.id}
 
 @app.delete("/api/bag-rules/{rule_id}")
 def delete_bag_rule(rule_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -159,20 +265,58 @@ def delete_bag_rule(rule_id: int, db: Session = Depends(get_db), user: User = De
     db.delete(row); db.commit()
     return {"ok":True}
 
+
+@app.get("/api/bag/taken")
+def get_bag_taken(day: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(422, "Дата должна быть в формате YYYY-MM-DD")
+    return [row.item for row in db.query(BagTaken).filter_by(user_id=user.id, day=day).all()]
+
+
+@app.put("/api/bag/taken")
+def set_bag_taken(payload: dict = Body(), db: Session = Depends(get_db), user: User = Depends(current_user)):
+    day, item, taken = str(payload.get("day", "")), str(payload.get("item", "")).strip(), payload.get("taken")
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(422, "Дата должна быть в формате YYYY-MM-DD")
+    if len(item) < 1 or len(item) > 180 or not isinstance(taken, bool):
+        raise HTTPException(422, "Неверная вещь или отметка")
+    row = db.query(BagTaken).filter_by(user_id=user.id, day=day, item=item).first()
+    if taken and row is None:
+        db.add(BagTaken(user_id=user.id, day=day, item=item))
+    elif not taken and row is not None:
+        db.delete(row)
+    db.commit()
+    return {"ok": True}
+
 @app.get("/api/weather")
-async def weather(user: User = Depends(current_user)):
+async def weather(user: User = Depends(current_user), db: Session = Depends(get_db)):
     """Погода по городу пользователя: берётся из домашнего адреса (до первой запятой)."""
-    return await get_weather_forecast(user)
+    return await get_weather_forecast(user, db)
 
 @app.get("/api/plan")
-def plan(day: str = "today", db: Session = Depends(get_db), user: User = Depends(current_user)):
+async def plan(day: str = "today", db: Session = Depends(get_db), user: User = Depends(current_user)):
     target = date.today() + (timedelta(days=1) if day == "tomorrow" else timedelta())
-    return build_plan(db, user, target)
+    result = build_plan(db, user, target, include_window_candidates=True)
+    result["windows"] = await refine_windows(result["windows"], user.min_window_minutes or 40)
+    if result["departure_time"]:
+        result = apply_weather(result, await get_weather_forecast(user, db),
+                               travel_mode=user.travel_mode, buffer_minutes=user.weather_buffer_minutes)
+    for window in result["windows"][:2]:
+        window["places"] = await find_places(window["campus_key"]) if window["campus_key"] and window["available_minutes"] >= 25 else []
+    return result
 
 @app.get("/api/windows")
-def windows(day: str = "today", db: Session = Depends(get_db), user: User = Depends(current_user)):
+async def windows(day: str = "today", db: Session = Depends(get_db), user: User = Depends(current_user)):
     target = date.today() + (timedelta(days=1) if day == "tomorrow" else timedelta())
-    return build_plan(db, user, target)["windows"]
+    result = build_plan(db, user, target, include_window_candidates=True)["windows"]
+    result = await refine_windows(result, user.min_window_minutes or 40)
+    for window in result[:2]:
+        window["places"] = await find_places(window["campus_key"]) if window["campus_key"] and window["available_minutes"] >= 25 else []
+    return result
 
 @app.post("/api/agent/chat")
 async def chat(payload: AgentChatIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -211,6 +355,10 @@ def delete_agent_chat_data(chat_id: int, db: Session = Depends(get_db), user: Us
         raise HTTPException(403, "Удалить общую историю может только администратор группы")
     message_ids = [x[0] for x in db.query(ChatMessage.id).filter_by(chat_id=chat_id).all()]
     if message_ids:
+        db.query(ScheduleSuggestion).filter(ScheduleSuggestion.source_message_id.in_(message_ids)).delete(synchronize_session=False)
+        fact_ids = [x[0] for x in db.query(MemoryFact.id).filter(MemoryFact.source_message_id.in_(message_ids)).all()]
+        if fact_ids:
+            db.query(UserTaskState).filter(UserTaskState.fact_id.in_(fact_ids)).delete(synchronize_session=False)
         db.query(AttachmentPayload).filter(AttachmentPayload.message_id.in_(message_ids)).delete(synchronize_session=False)
         db.query(AnalysisQueue).filter(AnalysisQueue.message_id.in_(message_ids)).delete(synchronize_session=False)
         db.query(MemoryFact).filter(MemoryFact.source_message_id.in_(message_ids)).delete(synchronize_session=False)
@@ -246,8 +394,29 @@ def agent_facts(kind: str | None = None, db: Session = Depends(get_db), user: Us
     ids = accessible_chat_ids(db, user)
     query = db.query(MemoryFact).filter(MemoryFact.chat_id.in_(ids))
     if kind: query = query.filter_by(kind=kind)
+    rows = query.order_by(MemoryFact.created_at.desc()).limit(200).all()
+    states = {x.fact_id: x.done for x in db.query(UserTaskState).filter(
+        UserTaskState.user_id == user.id, UserTaskState.fact_id.in_([row.id for row in rows])).all()}
     return [{"id": x.id, "chat_id": x.chat_id, "kind": x.kind, "statement": x.statement, "status": x.status,
-             "confidence": x.confidence, "assignee": x.assignee, "due_at": x.due_at} for x in query.order_by(MemoryFact.created_at.desc()).limit(200).all()]
+             "confidence": x.confidence, "assignee": x.assignee, "due_at": x.due_at,
+             "done_for_me": states.get(x.id, False)} for x in rows]
+
+
+@app.put("/api/agent/tasks/{fact_id}/status")
+def set_my_task_status(fact_id: int, payload: dict = Body(), db: Session = Depends(get_db), user: User = Depends(current_user)):
+    done = payload.get("done")
+    if not isinstance(done, bool):
+        raise HTTPException(422, "Укажите done: true или false")
+    fact = db.query(MemoryFact).filter_by(id=fact_id, kind="task").first()
+    if fact is None or fact.chat_id not in accessible_chat_ids(db, user):
+        raise HTTPException(404, "Задача не найдена")
+    state = db.query(UserTaskState).filter_by(user_id=user.id, fact_id=fact_id).first()
+    if state is None:
+        state = UserTaskState(user_id=user.id, fact_id=fact_id)
+        db.add(state)
+    state.done = done
+    db.commit()
+    return {"ok": True, "done": done}
 
 @app.get("/api/agent/monitors")
 def monitors(db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -305,7 +474,8 @@ def agent_usage(db: Session = Depends(get_db), user: User = Depends(current_user
 
 def _verify_internal(token: str | None):
     expected = settings.internal_api_token or settings.app_secret
-    if not expected or expected in {"change-me", "change-this-to-a-long-random-secret", "replace-with-a-long-random-value"} or token != expected:
+    if (not expected or expected in {"change-me", "change-this-to-a-long-random-secret", "replace-with-a-long-random-value"}
+            or not token or not hmac.compare_digest(token, expected)):
         raise HTTPException(401, "Invalid internal token")
 
 @app.post("/internal/telegram/message")
@@ -321,6 +491,15 @@ async def internal_agent_chat(payload: dict, x_internal_token: str | None = Head
     message = str(payload.get("message", "")).strip()
     if not message: raise HTTPException(400, "Пустое сообщение")
     return await agent_reply(db, user, message, payload.get("chat_ids") or [], str(payload.get("detail", "normal")))
+
+
+@app.post("/internal/study/weather")
+async def internal_study_weather(payload: dict, x_internal_token: str | None = Header(default=None), db: Session = Depends(get_db)):
+    _verify_internal(x_internal_token)
+    user = db.query(User).filter_by(telegram_id=int(payload.get("telegram_id", 0))).first()
+    if user is None:
+        raise HTTPException(404, "Профиль не найден")
+    return await get_weather_forecast(user, db)
 
 @app.post("/internal/agent/settings")
 def internal_agent_settings(payload: dict, x_internal_token: str | None = Header(default=None), db: Session = Depends(get_db)):

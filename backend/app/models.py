@@ -14,8 +14,11 @@ class User(Base):
     travel_minutes: Mapped[int] = mapped_column(Integer, default=35)
     prep_minutes: Mapped[int] = mapped_column(Integer, default=20)
     buffer_minutes: Mapped[int] = mapped_column(Integer, default=10)
+    weather_buffer_minutes: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
     travel_mode: Mapped[str] = mapped_column(String(30), default="public_transport")  # public_transport | personal
     first_notification_time: Mapped[str] = mapped_column(String(5), default="07:00", server_default="07:00")  # HH:MM, локальное время пользователя
+    evening_reminder_time: Mapped[str] = mapped_column(String(5), default="20:00", server_default="20:00")
+    min_window_minutes: Mapped[int] = mapped_column(Integer, default=40, server_default="40")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     lessons: Mapped[list["Lesson"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     bag_rules: Mapped[list["BagRule"]] = relationship(back_populates="user", cascade="all, delete-orphan")
@@ -34,6 +37,13 @@ class EstimatedRoute(Base):
     provider: Mapped[str] = mapped_column(String(30), default="Geoapify", server_default="Geoapify")
     calculated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
+
+class RouteAttempt(Base):
+    __tablename__ = "route_attempts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
 class Lesson(Base):
     __tablename__ = "lessons"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -48,6 +58,7 @@ class Lesson(Base):
     week_parity: Mapped[str] = mapped_column(String(10), default="both")
     notes: Mapped[str] = mapped_column(Text, default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    manually_edited: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     user: Mapped["User"] = relationship(back_populates="lessons")
 
 class BagRule(Base):
@@ -59,6 +70,38 @@ class BagRule(Base):
     items: Mapped[str] = mapped_column(Text)  # comma-separated MVP
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     user: Mapped["User"] = relationship(back_populates="bag_rules")
+
+
+class BagTaken(Base):
+    __tablename__ = "bag_taken"
+    __table_args__ = (UniqueConstraint("user_id", "day", "item", name="uq_bag_taken_user_day_item"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    item: Mapped[str] = mapped_column(String(180))
+
+
+class ScheduleSuggestion(Base):
+    __tablename__ = "schedule_suggestions"
+    __table_args__ = (UniqueConstraint("user_id", "source_message_id", "lesson_id", name="uq_schedule_suggestion_source"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    source_message_id: Mapped[int] = mapped_column(ForeignKey("chat_messages.id"), index=True)
+    lesson_id: Mapped[int] = mapped_column(ForeignKey("lessons.id"), index=True)
+    proposed_room: Mapped[str] = mapped_column(String(80))
+    proposed_start_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    proposed_end_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class UserTaskState(Base):
+    __tablename__ = "user_task_states"
+    __table_args__ = (UniqueConstraint("user_id", "fact_id", name="uq_user_task_state"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    fact_id: Mapped[int] = mapped_column(ForeignKey("memory_facts.id"), index=True)
+    done: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class TelegramChat(Base):
     __tablename__ = "telegram_chats"

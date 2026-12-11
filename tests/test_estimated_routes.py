@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +67,26 @@ def test_coordinate_route_uses_geoapify(monkeypatch):
         route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "personal")
     with pytest.raises(RouteUnavailable):
         route_service.route_minutes((float("nan"), 30.3), campus_point("morskaya"), "personal")
+
+
+def test_geoapify_failure_traceback_hides_key_and_coordinates(monkeypatch):
+    import httpx
+    import route_service
+    monkeypatch.setenv("GEOAPIFY_API_KEY", "private-test-key")
+    def fail(url, params, timeout):
+        request = httpx.Request("GET", url, params=params)
+        raise httpx.ConnectError("connection failed", request=request)
+    monkeypatch.setattr(route_service.httpx, "get", fail)
+    origin = (59.9, 30.3)
+    destination = campus_point("morskaya")
+    try:
+        route_service.route_minutes(origin, destination, "personal")
+    except RouteUnavailable as error:
+        rendered = "".join(traceback.format_exception(error))
+        assert "private-test-key" not in rendered
+        assert "59.9" not in rendered
+    else:
+        raise AssertionError("network failure was accepted")
 
 
 def test_profile_persistence_and_migration_in_isolated_database(tmp_path):

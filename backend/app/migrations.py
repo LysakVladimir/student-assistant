@@ -2,11 +2,28 @@
 
 Only additive migrations are allowed here. Existing tables/data are never dropped.
 """
+import logging
 from sqlalchemy import inspect, text
 
 from .db import Base, engine
+from . import models  # register every mapped table before create_all
 
-SCHEMA_VERSION = "2026_12_04_geoapify_routes_v2"
+SCHEMA_VERSION = "2026_12_10_schedule_time_v9"
+logger = logging.getLogger(__name__)
+
+
+def _ensure_route_uniqueness() -> None:
+    inspector = inspect(engine)
+    named = {item["name"] for item in inspector.get_indexes("estimated_routes")}
+    named.update(item["name"] for item in inspector.get_unique_constraints("estimated_routes"))
+    if "uq_estimated_route_user_campus" in named:
+        return
+    with engine.begin() as connection:
+        duplicate = connection.execute(text("SELECT user_id, campus_key FROM estimated_routes GROUP BY user_id, campus_key HAVING COUNT(*) > 1 LIMIT 1")).first()
+        if duplicate:
+            logger.warning("Cannot add estimated_routes unique index: duplicate user/campus rows exist; no data was changed")
+            return
+        connection.execute(text("CREATE UNIQUE INDEX uq_estimated_route_user_campus ON estimated_routes (user_id, campus_key)"))
 
 
 def _ensure_user_settings_columns() -> None:
@@ -16,7 +33,7 @@ def _ensure_user_settings_columns() -> None:
         if "first_notification_time" not in columns:
             connection.execute(text("ALTER TABLE users ADD COLUMN first_notification_time VARCHAR(5) NOT NULL DEFAULT '07:00'"))
         # Раньше travel_mode принимал любую строку; теперь допустимы только два значения.
-        connection.execute(text("UPDATE users SET travel_mode='public_transport' WHERE travel_mode IS NULL OR travel_mode NOT IN ('public_transport','personal')"))
+        connection.execute(text("UPDATE users SET travel_mode='public_transport' WHERE travel_mode IS NULL OR travel_mode NOT IN ('public_transport','personal','walking')"))
 
 
 def apply_migrations() -> None:
@@ -27,6 +44,28 @@ def apply_migrations() -> None:
         return
     # SQLAlchemy emits dialect-correct CREATE TABLE IF NOT EXISTS statements.
     Base.metadata.create_all(bind=engine)
+    _ensure_route_uniqueness()
+    lesson_columns = {c["name"] for c in inspect(engine).get_columns("lessons")}
+    if "manually_edited" not in lesson_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE lessons ADD COLUMN manually_edited BOOLEAN NOT NULL DEFAULT 0"))
+    user_columns = {c["name"] for c in inspect(engine).get_columns("users")}
+    if "weather_buffer_minutes" not in user_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE users ADD COLUMN weather_buffer_minutes INTEGER NOT NULL DEFAULT 10"))
+    if "evening_reminder_time" not in user_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE users ADD COLUMN evening_reminder_time VARCHAR(5) NOT NULL DEFAULT '20:00'"))
+    if "min_window_minutes" not in user_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE users ADD COLUMN min_window_minutes INTEGER NOT NULL DEFAULT 40"))
+    suggestion_columns = {c["name"] for c in inspect(engine).get_columns("schedule_suggestions")}
+    if "proposed_start_time" not in suggestion_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE schedule_suggestions ADD COLUMN proposed_start_time VARCHAR(5)"))
+    if "proposed_end_time" not in suggestion_columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE schedule_suggestions ADD COLUMN proposed_end_time VARCHAR(5)"))
     if not exists:
         _ensure_user_settings_columns()
         route_columns = {c["name"] for c in inspect(engine).get_columns("estimated_routes")}

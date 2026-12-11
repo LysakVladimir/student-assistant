@@ -13,9 +13,10 @@ def week_parity(on: date) -> str:
     ref = None
     raw = os.getenv("ODD_WEEK_REFERENCE", "").strip()
     if raw:
-        try: ref = date.fromisoformat(raw)
-        except ValueError: ref = None
+        ref = date.fromisoformat(raw)
     if ref is None:
+        if os.getenv("APP_ENVIRONMENT", "development") == "production":
+            raise RuntimeError("ODD_WEEK_REFERENCE must be a verified odd GUAP week date")
         year = on.year if on >= date(on.year, 9, 1) else on.year - 1
         ref = date(year, 9, 1)
     weeks = ((on - timedelta(days=on.weekday())) - (ref - timedelta(days=ref.weekday()))).days // 7
@@ -25,7 +26,8 @@ TRAVEL_NOTE="Ориентировочное время в пути: {time} Ак�
 
 def estimated_minutes(db, user, campus_key):
     """Время в пути до корпуса, сохранённое при смене домашнего адреса (None — нет данных или адрес/транспорт уже другие)."""
-    row=db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
+    row=db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).order_by(
+        EstimatedRoute.calculated_at.desc(), EstimatedRoute.id.desc()).first()
     if row and row.provider=="Geoapify" and row.address==user.home_address and row.travel_mode==user.travel_mode:
         return row.minutes
     return None

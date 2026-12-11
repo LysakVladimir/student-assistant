@@ -41,11 +41,11 @@ def second_due(lesson, minutes, buffer_minutes, prep_minutes, day, timezone_name
 def is_due(due, now_utc, grace_minutes=30):
     return due is not None and timedelta(0) <= now_utc - due.astimezone(timezone.utc) < timedelta(minutes=grace_minutes)
 
-def format_first(plan, lesson, campus, minutes, user):
+def format_first(plan, lesson, campus, minutes, user, adjusted_leave=None):
     if minutes is None:
         return plan + "\n\nПредполагаемое время в пути не рассчитано. Укажите домашний адрес."
     start = datetime.strptime(lesson.start_time, "%H:%M")
-    leave = (start - timedelta(minutes=minutes + user.buffer_minutes)).strftime("%H:%M")
+    leave = adjusted_leave.strftime("%H:%M") if adjusted_leave is not None else (start - timedelta(minutes=minutes + user.buffer_minutes)).strftime("%H:%M")
     return plan + f"\n\nКорпус первой пары: {campus}. Предположительно дорога займёт {minutes} мин. Предварительное время выхода: {leave}. Время примерное: для актуального времени в пути отправьте свою геолокацию."
 
 def format_second(lesson, campus, estimate_minutes, leave):

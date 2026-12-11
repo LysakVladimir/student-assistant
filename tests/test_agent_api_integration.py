@@ -43,6 +43,8 @@ def test_internal_telegram_to_memory_query_pipeline(monkeypatch):
     main.app.dependency_overrides[main.get_db] = override_db
     try:
         with TestClient(main.app) as client:
+            assert client.post("/internal/maintenance").status_code == 401
+            assert client.post("/internal/maintenance", headers={"X-Internal-Token": "wrong"}).status_code == 401
             stored = client.post("/internal/telegram/message", headers={"X-Internal-Token": "test-secret"}, json={
                 "chat_id": -100123, "message_id": 77, "author_id": 42, "author_name": "Иван",
                 "sent_at": datetime.utcnow().isoformat(), "content": "Собрание переносится на четверг, 16:00, аудитория 410",

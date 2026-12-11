@@ -1,4 +1,4 @@
-import asyncio, base64, logging, os, sys
+import asyncio, base64, json, logging, os, sys
 from io import BytesIO
 from pathlib import Path
 from datetime import date, timedelta
@@ -16,13 +16,13 @@ from app_models import User, Lesson, BagRule, TelegramChat, ChatAccess, AgentNot
 from plan import plan_text, find_route_target, NO_LESSONS_TEXT, DAYS, estimated_minutes as _estimate
 from geo import CAMPUSES, campus_point, distance_m, is_in_spb, resolve_campus
 from route_service import RouteUnavailable, route_minutes, format_travel_time
-from notifications import is_first_notification_due, local_now
+from notifications import is_first_notification_due, local_now, parse_hhmm
 from notification_schedule import first_lesson, first_due, second_due, leave_time, is_due, format_first, format_second, user_zone
 from message_routing import is_bot_addressed, strip_bot_mention, telegram_plain_text
 
 # При запуске без Docker читаем тот же .env из корня проекта, что и backend (в Docker переменные приходят из compose).
 ROOT_DIR = Path(__file__).resolve().parent.parent
-if not (ROOT_DIR / "parcer").exists():
+if not (ROOT_DIR / "campus_catalog.py").exists():
     ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -39,7 +39,7 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 INTERNAL_TOKEN = os.getenv("INTERNAL_API_TOKEN") or os.getenv("APP_SECRET", "")
 MAX_ATTACHMENT_BYTES = int(os.getenv("MAX_ATTACHMENT_BYTES", "10485760"))
 AI_ADMIN_TELEGRAM_ID = int(os.getenv("AI_ADMIN_TELEGRAM_ID", "0") or 0)
-if not TOKEN or TOKEN in ("replace_me", "your_bot_token"):
+if not TOKEN or TOKEN.startswith("CHANGE_ME") or TOKEN in ("replace_me", "your_bot_token"):
     raise RuntimeError("Задайте TELEGRAM_BOT_TOKEN в .env (токен из @BotFather)")
 engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800)
 Session = sessionmaker(bind=engine)
@@ -47,7 +47,6 @@ router = Router()
 
 ROUTE_TIMEOUT_SECONDS = int(os.getenv("ROUTE_TIMEOUT_SECONDS", "150"))
 ROUTE_STATE_TTL = timedelta(minutes=30)
-RECENT_LOCATIONS: dict[int, tuple[tuple[float, float], datetime]] = {}
 ROUTE_STATE: dict[int, dict] = {}  # telegram_id -> {"campus": ключ|None, "point": (lat, lon)|None, "expires": datetime}
 ROUTE_LOCK = asyncio.Lock()  # один браузер за раз
 
@@ -58,10 +57,10 @@ def ensure_user(db, tg_user) -> User:
         db.add(user); db.commit(); db.refresh(user)
     return user
 
-async def backend_post(path: str, payload: dict) -> dict:
+async def backend_post(path: str, payload: dict, *, timeout: int = 45) -> dict:
     if not INTERNAL_TOKEN or INTERNAL_TOKEN in {"change-me", "change-this-to-a-long-random-secret", "replace-with-a-long-random-value"}:
         raise RuntimeError("Задайте безопасный APP_SECRET или INTERNAL_API_TOKEN")
-    async with httpx.AsyncClient(timeout=45) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(API_BASE_URL + path, headers={"X-Internal-Token": INTERNAL_TOKEN}, json=payload)
         response.raise_for_status()
         return response.json()
@@ -95,7 +94,7 @@ async def plan_callback(call: CallbackQuery):
 
 @router.message(Command("help"))
 async def help_cmd(message: Message):
-    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/route — маршрут до ближайшей пары (Geoapify)\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
+    await message.answer("/today — план на сегодня\n/tomorrow — план на завтра\n/bag — список вещей\n/windows — окна между парами\n/weather — прогноз погоды\n/route — маршрут до ближайшей пары (Geoapify)\n/settings — настройки\n/ai — меню AI-агента\n/groups — подключённые группы\n\nВ группе администратор использует /ai_on, /ai_off и /ai_interactive. Открой Mini App кнопкой в /start, чтобы редактировать расписание.")
 
 @router.message(Command("ai"))
 async def ai_menu(message: Message):
@@ -235,7 +234,8 @@ async def ingest_group_message(message: Message, *, addressed: bool = False):
                 for item in result["notifications"]:
                     user = db.get(User, item["user_id"])
                     if user:
-                        await message.bot.send_message(user.telegram_id, f"🔔 Совпало правило мониторинга:\n{item['message']}")
+                        prefix = "📅 Предложение по расписанию:" if item.get("kind") == "schedule_suggestion" else "🔔 Совпало правило мониторинга:"
+                        await message.bot.send_message(user.telegram_id, f"{prefix}\n{item['message']}")
     except Exception: log.exception("Ошибка сохранения сообщения группы")
 
 @router.edited_message(F.chat.type.in_({"group", "supergroup"}))
@@ -275,6 +275,19 @@ async def send_plan(message: Message, day: str):
 async def today(message: Message): await send_plan(message, "today")
 @router.message(Command("tomorrow"))
 async def tomorrow(message: Message): await send_plan(message, "tomorrow")
+@router.message(Command("weather"))
+async def weather_command(message: Message):
+    try:
+        result = await backend_post("/internal/study/weather", {"telegram_id": message.from_user.id})
+        if not result.get("available"):
+            await message.answer(result.get("message") or "Прогноз сейчас недоступен.")
+            return
+        current = result.get("current") or {}
+        advice = "; ".join(result.get("advice") or [])
+        await message.answer(f"Погода: {current.get('label', 'нет описания')}, {current.get('temperature')} °C. {advice}".strip())
+    except Exception:
+        log.exception("Не удалось получить прогноз для Telegram")
+        await message.answer("Прогноз сейчас недоступен. Остальные функции работают.")
 @router.message(Command("bag"))
 async def bag(message: Message):
     with Session() as db:
@@ -296,6 +309,46 @@ def location_keyboard() -> ReplyKeyboardMarkup:
     # Кнопка запроса геопозиции в Telegram существует только в обычной (reply) клавиатуре; inline-кнопки её запросить не могут.
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📍 Отправить мою геопозицию", request_location=True)]],
                                resize_keyboard=True, one_time_keyboard=True, input_field_placeholder="Или отправьте точку через 📎 → Геопозиция")
+
+def departure_keyboard(day) -> InlineKeyboardMarkup:
+    suffix = day.isoformat()
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Выхожу", callback_data=f"departure:leave:{suffix}"),
+        InlineKeyboardButton(text="Отложить на 3 минуты", callback_data=f"departure:snooze:{suffix}"),
+    ]])
+
+@router.callback_query(F.data.startswith("departure:"))
+async def departure_action(call: CallbackQuery):
+    try:
+        _, action, day = call.data.split(":", 2)
+        date.fromisoformat(day)
+    except (ValueError, AttributeError):
+        return await call.answer("Неверное действие", show_alert=True)
+    with Session() as db:
+        user = db.query(User).filter_by(telegram_id=call.from_user.id).first()
+        note = db.query(AgentNotification).filter_by(dedupe_key=f"study:departure:{user.id}:{day}").first() if user else None
+        if note is None:
+            return await call.answer("Напоминание больше неактуально", show_alert=True)
+        try:
+            state = json.loads(note.content)
+            leave = datetime.fromisoformat(state["leave"])
+        except (ValueError, KeyError, TypeError):
+            return await call.answer("Напоминание повреждено", show_alert=True)
+        now = datetime.now(user_zone(user.timezone))
+        if state.get("state") != "pending" or now >= leave:
+            return await call.answer("Время действия истекло", show_alert=True)
+        if action == "leave":
+            state["state"] = "leaving"
+            reply = "Хорошей дороги!"
+        elif action == "snooze" and now + timedelta(minutes=3) < leave:
+            state["state"] = "snoozed"
+            state["snooze_until"] = (now + timedelta(minutes=3)).isoformat()
+            reply = "Напомню ещё раз через 3 минуты."
+        else:
+            return await call.answer("Откладывать уже поздно", show_alert=True)
+        note.content = json.dumps(state)
+        db.commit()
+    await call.answer(reply)
 
 def campus_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=c["name"], callback_data=f"rc:{key}")] for key, c in CAMPUSES.items()])
@@ -333,7 +386,8 @@ async def run_route(message: Message, telegram_id: int, campus_key: str, point_a
     point_b, name = campus_point(campus_key), CAMPUSES[campus_key]["name"]
     if distance_m(point_a, point_b) < 150:
         return await message.answer(f"Вы уже рядом с корпусом «{name}»", reply_markup=ReplyKeyboardRemove())
-    label = "автомобиль" if mode == "personal" else "общественный транспорт"
+    label = {"personal": "автомобиль", "public_transport": "общественный транспорт",
+             "walking": "пешком"}.get(mode, "общественный транспорт")
     await message.answer(f"Строю маршрут до корпуса «{name}» ({label})…", reply_markup=ReplyKeyboardRemove())
     try:
         async with ROUTE_LOCK:
@@ -368,7 +422,6 @@ async def route_location(message: Message):
     lat, lon = message.location.latitude, message.location.longitude
     if not is_in_spb(lat, lon):
         return await message.answer(f"⚠️ Эта геопозиция ({lat:.4f}, {lon:.4f}) находится вне Санкт-Петербурга. Возможно, GPS глушат и точка определилась неправильно.\n\nОтправьте точку самостоятельно: 📎 → «Геопозиция» → выберите нужное место на карте → «Отправить выбранную геопозицию». Либо нажмите кнопку ниже, чтобы определить ещё раз.", reply_markup=location_keyboard())
-    RECENT_LOCATIONS[message.from_user.id] = ((lat, lon), datetime.utcnow())
     state = route_state(message.from_user.id)
     state["point"] = (lat, lon)
     key = state["campus"]
@@ -419,7 +472,7 @@ async def settings_cmd(message: Message):
     with Session() as db:
         user = db.query(User).filter_by(telegram_id=message.from_user.id).first()
         if not user: return await message.answer("Сначала нажмите /start.")
-        transport = {"public_transport": "общественный", "personal": "личный"}.get(user.travel_mode, "общественный")
+        transport = {"public_transport": "общественный", "personal": "личный", "walking": "пешком"}.get(user.travel_mode, "общественный")
         await message.answer(f"Предпочитаемый транспорт: {transport}\nВремя первого уведомления: {user.first_notification_time or '07:00'}\nСборы: {user.prep_minutes} мин.\nЗапас: {user.buffer_minutes} мин.\nГород/адрес: {user.home_address or 'не задан'}\nИзменить настройки можно в Mini App.")
 
 @router.message()
@@ -470,32 +523,192 @@ def _claim_notification(db, user_id, key, kind, content):
         return False
 
 
+def _wet_weather_at(forecast, target):
+    """Return the closest forecast's rain flag, or None when no suitable hour exists."""
+    samples = []
+    for hour in forecast.get("forecast_hours", forecast.get("hours", [])):
+        try:
+            when = datetime.fromisoformat(hour["at"])
+            distance = abs((when - target.replace(tzinfo=None)).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            continue
+        if distance <= 3 * 3600:
+            samples.append((distance, hour))
+    if not samples:
+        return None
+    hour = min(samples, key=lambda item: item[0])[1]
+    return (hour.get("precip_prob") or 0) >= 60 or hour.get("icon") in {"🌧️", "⛈️", "🌨️"}
+
+
+async def _notification_user_ids():
+    """Read users in bounded pages and yield to other bot handlers between pages."""
+    batch_size = max(1, min(1000, int(os.getenv("NOTIFICATION_USER_BATCH_SIZE", "100"))))
+    last_id = 0
+    while True:
+        with Session() as db:
+            ids = [row.id for row in db.query(User.id).filter(User.id > last_id).order_by(User.id).limit(batch_size).all()]
+        if not ids:
+            return
+        for user_id in ids:
+            yield user_id
+        last_id = ids[-1]
+        await asyncio.sleep(0)
+
+
 async def send_study_notifications(bot: Bot, now_utc=None):
     """Rebuild today's due times from MySQL each tick; persistent dedupe survives restart."""
     from datetime import timezone
     now_utc = now_utc or datetime.now(timezone.utc)
-    for telegram_id, (_, received) in list(RECENT_LOCATIONS.items()):
-        if datetime.utcnow() - received > timedelta(minutes=15):
-            RECENT_LOCATIONS.pop(telegram_id, None)
-    with Session() as db:
-        user_ids = [row.id for row in db.query(User.id).all()]
-    for user_id in user_ids:
+    weather_requests = 0
+    weather_limit = max(1, int(os.getenv("WEATHER_CHECKS_PER_TICK", "20")))
+    route_refreshes = 0
+    route_refresh_limit = max(1, int(os.getenv("ROUTE_REFRESHES_PER_TICK", "5")))
+    async for user_id in _notification_user_ids():
         with Session() as db:
             user = db.get(User, user_id)
             local_day = now_utc.astimezone(user_zone(user.timezone)).date()
+            tomorrow = local_day + timedelta(days=1)
+            evening_time = parse_hhmm(user.evening_reminder_time)
+            if evening_time and first_lesson(db, user, tomorrow):
+                evening_due = datetime(local_day.year, local_day.month, local_day.day,
+                                       *evening_time, tzinfo=user_zone(user.timezone))
+                evening_key = f"study:bag_evening:{user.id}:{tomorrow.isoformat()}"
+                if is_due(evening_due, now_utc) and not db.query(AgentNotification).filter_by(dedupe_key=evening_key).first():
+                    evening_text = "🎒 Вещи на завтра\n\n" + plan_text(db, user, target_date=tomorrow, include_departure=False)
+                    tomorrow_lesson = first_lesson(db, user, tomorrow)
+                    tomorrow_campus = resolve_campus(tomorrow_lesson.room, tomorrow_lesson.campus)
+                    tomorrow_estimate = _estimate(db, user, tomorrow_campus) if tomorrow_campus else None
+                    tomorrow_leave = (leave_time(tomorrow_lesson, tomorrow_estimate, user.buffer_minutes,
+                                                tomorrow, user.timezone) if tomorrow_estimate is not None else None)
+                    if (tomorrow_leave and user.travel_mode in {"walking", "public_transport"}
+                            and weather_requests < weather_limit):
+                        try:
+                            weather_requests += 1
+                            forecast = await backend_post("/internal/study/weather", {"telegram_id": user.telegram_id}, timeout=10)
+                            if forecast.get("available") and _wet_weather_at(forecast, tomorrow_leave) is True:
+                                evening_text += "\n\nПо прогнозу к выходу возможен дождь: положите зонт."
+                        except Exception:
+                            pass
+                    if _claim_notification(db, user.id, evening_key, "study_bag_evening", evening_text):
+                        try:
+                            await bot.send_message(user.telegram_id, evening_text)
+                            note = db.query(AgentNotification).filter_by(dedupe_key=evening_key).first()
+                            note.sent_at = datetime.utcnow(); db.commit()
+                        except Exception:
+                            log.exception("Evening bag reminder failed for user %s", user.id)
+            departure_key = f"study:departure:{user.id}:{local_day.isoformat()}"
+            departure_note = db.query(AgentNotification).filter_by(dedupe_key=departure_key).first()
+            if departure_note:
+                try:
+                    departure_state = json.loads(departure_note.content)
+                    reminder_at = datetime.fromisoformat(departure_state["snooze_until"])
+                    leave_at = datetime.fromisoformat(departure_state["leave"])
+                    if (departure_state.get("state") == "snoozed" and
+                            reminder_at <= now_utc.astimezone(user_zone(user.timezone)) < leave_at):
+                        await bot.send_message(user.telegram_id, "Выходить скоро. Проверьте вещи и отправляйтесь вовремя.")
+                        departure_state["state"] = "snoozed_sent"
+                        departure_note.content = json.dumps(departure_state)
+                        db.commit()
+                except (KeyError, TypeError, ValueError):
+                    log.warning("Invalid departure reminder state for user %s", user.id)
+                except Exception:
+                    log.exception("Snoozed departure reminder failed for user %s", user.id)
             for day in (local_day, local_day + timedelta(days=1)):
                 lesson = first_lesson(db, user, day)
                 if lesson is None:
                     continue
                 campus_key = resolve_campus(lesson.room, lesson.campus)
                 estimate = _estimate(db, user, campus_key) if campus_key else None
-                if day == local_day and is_due(first_due(user, day), now_utc):
+                if (day == local_day and campus_key and estimate is not None
+                        and is_due(first_due(user, day), now_utc)
+                        and os.getenv("GEOAPIFY_API_KEY", "").strip()
+                        and route_refreshes < route_refresh_limit
+                        and not db.query(AgentNotification).filter_by(dedupe_key=f"first_plan:{user.id}:{day.isoformat()}").first()
+                        and not db.query(AgentNotification).filter_by(dedupe_key=f"study:second:{user.id}:{day.isoformat()}").first()):
+                    route_row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key,
+                        address=user.home_address, travel_mode=user.travel_mode, provider="Geoapify").order_by(
+                            EstimatedRoute.calculated_at.desc(), EstimatedRoute.id.desc()).first()
+                    refresh_key = f"study:route_refresh:{user.id}:{day.isoformat()}"
+                    if (route_row and route_row.calculated_at and route_row.calculated_at.date() < day
+                            and _claim_notification(db, user.id, refresh_key, "study_route_refresh", "attempted")):
+                        route_refreshes += 1
+                        try:
+                            estimate = await asyncio.to_thread(route_minutes, (route_row.home_lat, route_row.home_lon),
+                                                               campus_point(campus_key), user.travel_mode)
+                            route_row.minutes = estimate
+                            route_row.calculated_at = datetime.utcnow()
+                            db.commit()
+                        except RouteUnavailable:
+                            log.warning("Route refresh unavailable for user %s", user.id)
+                base_leave = leave_time(lesson, estimate, user.buffer_minutes, day, user.timezone) if estimate is not None else None
+                weather_wet = None
+                if (day == local_day and base_leave and user.travel_mode in {"walking", "public_transport"}
+                        and user.weather_buffer_minutes > 0):
+                    baseline_key = f"study:weather_baseline:{user.id}:{day.isoformat()}"
+                    baseline = db.query(AgentNotification).filter_by(dedupe_key=baseline_key).first()
+                    baseline_due = base_leave - timedelta(hours=2)
+                    if baseline is None and is_due(baseline_due, now_utc, grace_minutes=5) and weather_requests < weather_limit:
+                        try:
+                            weather_requests += 1
+                            forecast = await backend_post("/internal/study/weather", {"telegram_id": user.telegram_id}, timeout=10)
+                            wet = _wet_weather_at(forecast, base_leave) if forecast.get("available") else None
+                        except Exception:
+                            wet = None
+                        _claim_notification(db, user.id, baseline_key, "study_weather_baseline", json.dumps({"wet": wet}))
+                        baseline = db.query(AgentNotification).filter_by(dedupe_key=baseline_key).first()
+                    if baseline:
+                        try:
+                            weather_wet = json.loads(baseline.content).get("wet")
+                        except (ValueError, TypeError):
+                            weather_wet = None
+                        alert_key = f"study:weather_alert:{user.id}:{day.isoformat()}"
+                        alert_due = base_leave - timedelta(hours=1)
+                        if (is_due(alert_due, now_utc, grace_minutes=5) and weather_requests < weather_limit
+                                and not db.query(AgentNotification).filter_by(dedupe_key=alert_key).first()):
+                            try:
+                                weather_requests += 1
+                                forecast = await backend_post("/internal/study/weather", {"telegram_id": user.telegram_id}, timeout=10)
+                                latest = _wet_weather_at(forecast, base_leave) if forecast.get("available") else None
+                            except Exception:
+                                latest = None
+                            if latest is not None and latest != weather_wet:
+                                weather_wet = latest
+                                revised = base_leave - timedelta(minutes=user.weather_buffer_minutes if latest else 0)
+                                message = (f"Прогноз изменился: {'ожидается дождь' if latest else 'дождь больше не ожидается'}. "
+                                           f"Новое ориентировочное время выхода: {revised:%H:%M}." +
+                                           (" Возьмите зонт." if latest else ""))
+                                if _claim_notification(db, user.id, alert_key, "study_weather_alert", json.dumps({"wet": latest, "message": message})):
+                                    try:
+                                        await bot.send_message(user.telegram_id, message)
+                                        note = db.query(AgentNotification).filter_by(dedupe_key=alert_key).first()
+                                        note.sent_at = datetime.utcnow(); db.commit()
+                                    except Exception:
+                                        log.exception("Weather change alert failed for user %s", user.id)
+                            else:
+                                _claim_notification(db, user.id, alert_key, "study_weather_alert", json.dumps({"wet": weather_wet}))
+                        alert = db.query(AgentNotification).filter_by(dedupe_key=alert_key).first()
+                        if alert:
+                            try:
+                                weather_wet = json.loads(alert.content).get("wet")
+                            except (ValueError, TypeError):
+                                pass
+                weather_extra = user.weather_buffer_minutes if weather_wet else 0
+                adjusted_leave = base_leave - timedelta(minutes=weather_extra) if base_leave else None
+                second_key = f"study:second:{user.id}:{day.isoformat()}"
+                first_key = f"first_plan:{user.id}:{day.isoformat()}"
+                if (day == local_day and is_due(first_due(user, day), now_utc)
+                        and not db.query(AgentNotification).filter_by(dedupe_key=second_key).first()
+                        and not db.query(AgentNotification).filter_by(dedupe_key=first_key).first()):
                     text = plan_text(db, user, target_date=day, include_departure=False)
                     if campus_key:
-                        text = format_first(text, lesson, CAMPUSES[campus_key]["name"], estimate, user)
+                        text = format_first(text, lesson, CAMPUSES[campus_key]["name"], estimate, user, adjusted_leave)
+                        if weather_wet is True:
+                            text += f"\nПогода: возможен дождь; выход на {weather_extra} мин. раньше. Возьмите зонт."
+                        elif weather_wet is None:
+                            text += "\nПогодная поправка не применена: прогноз ко времени выхода ещё не проверен."
                     else:
                         text += "\n\nКорпус первой пары не определён; предварительное время дороги недоступно."
-                    key = f"first_plan:{user.id}:{day.isoformat()}"
+                    key = first_key
                     if _claim_notification(db, user.id, key, "study_first", text):
                         try:
                             await bot.send_message(user.telegram_id, text, reply_markup=location_keyboard())
@@ -508,19 +721,47 @@ async def send_study_notifications(bot: Bot, now_utc=None):
                 due = second_due(lesson, estimate, user.buffer_minutes, user.prep_minutes, day, user.timezone)
                 if due is None:
                     continue
+                due -= timedelta(minutes=weather_extra)
+                leave = adjusted_leave
+                alarm_due = leave - timedelta(minutes=5)
+                if day == local_day and due < alarm_due and is_due(alarm_due, now_utc) and now_utc < leave.astimezone(timezone.utc):
+                    alarm_key = f"study:departure:{user.id}:{day.isoformat()}"
+                    state = json.dumps({"state": "pending", "leave": leave.isoformat()})
+                    if _claim_notification(db, user.id, alarm_key, "study_departure", state):
+                        try:
+                            await bot.send_message(user.telegram_id, f"Выходить через 5 минут. Пара в {lesson.start_time}; ориентировочное время выхода {leave:%H:%M}.",
+                                                   reply_markup=departure_keyboard(day))
+                            note = db.query(AgentNotification).filter_by(dedupe_key=alarm_key).first()
+                            note.sent_at = datetime.utcnow(); db.commit()
+                        except Exception:
+                            log.exception("Departure reminder failed for user %s", user.id)
+                if db.query(AgentNotification).filter_by(dedupe_key=f"study:departure:{user.id}:{day.isoformat()}").first():
+                    continue
                 if not is_due(due, now_utc):
                     continue
-                key = f"study:second:{user.id}:{day.isoformat()}"
+                key = second_key
                 if db.query(AgentNotification).filter_by(dedupe_key=key).first():
                     continue
-                leave = leave_time(lesson, estimate, user.buffer_minutes, day, user.timezone)
                 text = format_second(lesson, CAMPUSES[campus_key]["name"], estimate, leave)
+                if weather_wet is True:
+                    text = text.replace("Обращаем внимание", f"Погода: возможен дождь; запас {weather_extra} мин. уже учтён. Возьмите зонт.\n\nОбращаем внимание")
+                elif weather_wet is None:
+                    text = text.replace("Обращаем внимание", "Погодная поправка не применена: прогноз ко времени выхода недоступен.\n\nОбращаем внимание")
+                # If preparation starts before the configured morning summary, combine
+                # both messages at the earlier safe time. Never delay the departure advice.
+                summary_due = first_due(user, day)
+                combined = summary_due is not None and due < summary_due
+                if combined:
+                    text = plan_text(db, user, target_date=day, include_departure=False) + "\n\n" + text
                 if _claim_notification(db, user.id, key, "study_second", text):
                     try:
                         route_state(user.telegram_id).update(campus=campus_key, point=None)  # геолокация в ответ строит маршрут до этого корпуса
                         await bot.send_message(user.telegram_id, text, reply_markup=location_keyboard())
                         note = db.query(AgentNotification).filter_by(dedupe_key=key).first()
                         note.sent_at = datetime.utcnow(); db.commit()
+                        if combined:
+                            first_key = f"first_plan:{user.id}:{day.isoformat()}"
+                            _claim_notification(db, user.id, first_key, "study_first", text)
                     except Exception:
                         log.exception("Second study notification failed for user %s", user.id)
 

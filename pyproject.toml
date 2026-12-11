@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "studypilot-shared"
+version = "0.1.0"
+description = "Shared campus catalog and Geoapify route service for StudyPilot"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = ["campus_catalog", "route_service"]

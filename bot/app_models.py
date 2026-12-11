@@ -13,11 +13,15 @@ class User(Base):
     travel_minutes: Mapped[int]=mapped_column(Integer, default=35)
     prep_minutes: Mapped[int]=mapped_column(Integer, default=20)
     buffer_minutes: Mapped[int]=mapped_column(Integer, default=10)
+    weather_buffer_minutes: Mapped[int]=mapped_column(Integer, default=10, server_default="10")
     travel_mode: Mapped[str]=mapped_column(String(30), default="public_transport")
     first_notification_time: Mapped[str]=mapped_column(String(5), default="07:00", server_default="07:00")
+    evening_reminder_time: Mapped[str]=mapped_column(String(5), default="20:00", server_default="20:00")
+    min_window_minutes: Mapped[int]=mapped_column(Integer, default=40, server_default="40")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 class EstimatedRoute(Base):
     __tablename__ = "estimated_routes"
+    __table_args__ = (UniqueConstraint("user_id", "campus_key", name="uq_estimated_route_user_campus"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     campus_key: Mapped[str] = mapped_column(String(40))
@@ -43,6 +47,7 @@ class Lesson(Base):
     week_parity: Mapped[str]=mapped_column(String(10), default="both")
     notes: Mapped[str]=mapped_column(Text, default="")
     active: Mapped[bool]=mapped_column(Boolean, default=True)
+    manually_edited: Mapped[bool]=mapped_column(Boolean, default=False, server_default="0")
 class BagRule(Base):
     __tablename__="bag_rules"
     id: Mapped[int]=mapped_column(Integer, primary_key=True)

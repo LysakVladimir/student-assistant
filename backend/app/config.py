@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import date
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Корень проекта (при локальном запуске: backend/app/config.py -> ../..)
@@ -44,6 +45,9 @@ class Settings(BaseSettings):
     app_secret: str = "change-me"
     database_url: str = DEFAULT_SQLITE_URL
     dev_auth: bool = True
+    app_environment: str = "development"
+    cors_origins: str = ""
+    geoapify_user_hourly_limit: int = 10
     default_timezone: str = "Europe/Moscow"
     # Любая дата внутри НЕЧЁТНОЙ недели (YYYY-MM-DD). Если пусто — считаем от 1 сентября.
     odd_week_reference: str = ""
@@ -51,3 +55,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=(str(ROOT_DIR / ".env"), ".env", "../.env"), extra="ignore")
 
 settings = Settings()
+if settings.app_environment == "production" and settings.dev_auth:
+    raise RuntimeError("DEV_AUTH must be disabled in production")
+if settings.app_environment == "production":
+    if (len(settings.internal_api_token) < 32 or len(settings.app_secret) < 32 or
+            settings.internal_api_token.startswith("CHANGE_ME") or settings.app_secret.startswith("CHANGE_ME") or
+            settings.internal_api_token == settings.app_secret):
+        raise RuntimeError("Set two independent long INTERNAL_API_TOKEN and APP_SECRET values in production")
+    if not settings.telegram_bot_token or settings.telegram_bot_token.startswith("CHANGE_ME"):
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in production")
+if settings.odd_week_reference:
+    try:
+        date.fromisoformat(settings.odd_week_reference)
+    except ValueError as exc:
+        raise RuntimeError("ODD_WEEK_REFERENCE must be a real YYYY-MM-DD date in an odd GUAP study week") from exc
+elif settings.app_environment == "production":
+    raise RuntimeError("Set ODD_WEEK_REFERENCE to a verified odd GUAP study week before production")

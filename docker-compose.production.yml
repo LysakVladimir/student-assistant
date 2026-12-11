@@ -1,0 +1,68 @@
+name: studypilot-production
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-studypilot}
+      MYSQL_USER: ${MYSQL_USER:-studypilot}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -p$${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_ENVIRONMENT: production
+      DEV_AUTH: "false"
+      CORS_ORIGINS: https://${STUDYPILOT_DOMAIN:?Set STUDYPILOT_DOMAIN}
+      ODD_WEEK_REFERENCE: ${ODD_WEEK_REFERENCE:?Set a verified odd GUAP week date}
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4
+      GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+  bot:
+    build:
+      context: .
+      dockerfile: bot/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_ENVIRONMENT: production
+      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4
+      WEBAPP_URL: https://${STUDYPILOT_DOMAIN:?Set STUDYPILOT_DOMAIN}
+      ODD_WEEK_REFERENCE: ${ODD_WEEK_REFERENCE:?Set a verified odd GUAP week date}
+      API_BASE_URL: http://backend:8000
+      GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
+    depends_on:
+      backend:
+        condition: service_started
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.production
+    restart: unless-stopped
+    environment:
+      STUDYPILOT_DOMAIN: ${STUDYPILOT_DOMAIN:?Set STUDYPILOT_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+volumes:
+  mysql_data:
+  caddy_data:
+  caddy_config:

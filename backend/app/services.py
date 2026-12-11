@@ -2,7 +2,7 @@ import logging
 from datetime import date, datetime, timedelta
 import httpx
 from sqlalchemy.orm import Session
-from .models import Lesson, BagRule, User, EstimatedRoute
+from .models import Lesson, BagRule, User, EstimatedRoute, ScheduleSuggestion
 from .config import settings
 from .address import extract_city
 import requests
@@ -10,6 +10,7 @@ from route_service import format_travel_time
 from bs4 import BeautifulSoup
 import json
 import re
+import math
 from urllib.parse import urlparse, parse_qs
 
 logger = logging.getLogger(__name__)
@@ -28,10 +29,7 @@ def current_week_parity(on: date | None = None, reference_date: date | None = No
     """
     on = on or date.today()
     if reference_date is None and settings.odd_week_reference:
-        try:
-            reference_date = date.fromisoformat(settings.odd_week_reference)
-        except ValueError:
-            logger.warning("ODD_WEEK_REFERENCE=%r не похоже на YYYY-MM-DD, игнорирую", settings.odd_week_reference)
+        reference_date = date.fromisoformat(settings.odd_week_reference)
     if reference_date is None:
         year = on.year if on >= date(on.year, 9, 1) else on.year - 1
         reference_date = date(year, 9, 1)
@@ -47,14 +45,31 @@ def lessons_for_date(db: Session, user: User, day: date) -> list[Lesson]:
     parity = current_week_parity(day)
     return [x for x in rows if x.week_parity == "both" or x.week_parity == parity]
 
-def find_windows(lessons: list[Lesson], threshold: int = 40) -> list[dict]:
+def find_windows(lessons: list[Lesson], threshold: int = 40, include_candidates: bool = False) -> list[dict]:
+    from campus_catalog import resolve_campus, campus_point
     windows = []
     for first, second in zip(lessons, lessons[1:]):
         start = datetime.strptime(first.end_time, "%H:%M")
         end = datetime.strptime(second.start_time, "%H:%M")
         minutes = int((end-start).total_seconds() // 60)
-        if minutes >= threshold:
-            windows.append({"from": first.end_time, "to": second.start_time, "minutes": minutes})
+        if not hasattr(first, "room") and not hasattr(second, "room"):
+            if minutes >= threshold:
+                windows.append({"from": first.end_time, "to": second.start_time, "minutes": minutes})
+            continue
+        first_key = resolve_campus(getattr(first, "room", ""), getattr(first, "campus", ""))
+        second_key = resolve_campus(getattr(second, "room", ""), getattr(second, "campus", ""))
+        transfer = 0
+        if first_key and second_key and first_key != second_key:
+            a, b = campus_point(first_key), campus_point(second_key)
+            dlat, dlon = map(math.radians, (b[0]-a[0], b[1]-a[1]))
+            h = math.sin(dlat/2)**2 + math.cos(math.radians(a[0]))*math.cos(math.radians(b[0]))*math.sin(dlon/2)**2
+            transfer = math.ceil(2*6371*math.asin(math.sqrt(h))/4*60) + 5
+        available = max(0, minutes - transfer)
+        if available >= threshold or (include_candidates and minutes >= threshold):
+            windows.append({"from": first.end_time, "to": second.start_time, "minutes": minutes,
+                            "transfer_minutes": transfer, "available_minutes": available,
+                            "campus_key": first_key, "next_campus_key": second_key,
+                            "transfer_source": "rough walking distance" if transfer else None})
     return windows
 
 def bag_items(db: Session, user: User, lessons: list[Lesson]) -> list[str]:
@@ -139,20 +154,26 @@ def weather_advice(temp, precipitation, wind, code) -> list[str]:
     if (wind or 0) >= 10: tips.append("Сильный ветер: капюшон или ветровка")
     return tips or ["Погода спокойная, специальной экипировки не нужно"]
 
-async def get_weather_forecast(user: User) -> dict:
+async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
     """Погода по городу из настроек: сейчас, по часам на ближайшие сутки и на 3 дня. Open-Meteo, ключ не нужен."""
     query = extract_city(user.home_address)  # город — первая часть адреса до запятой
     if not query:
         return {"available": False, "message": "Укажите домашний адрес в настройках: город первым, затем через запятую улицу и дом."}
     try:
+        route = None
+        if db is not None:
+            route = db.query(EstimatedRoute).filter_by(user_id=user.id, address=user.home_address, provider="Geoapify").first()
         async with httpx.AsyncClient(timeout=8.0) as client:
-            geo = await client.get("https://geocoding-api.open-meteo.com/v1/search",
-                                   params={"name": query, "count": 1, "language": "ru", "countryCode": "RU", "format": "json"})
-            geo.raise_for_status()
-            results = geo.json().get("results") or []
-            if not results:
-                return {"available": False, "message": f"Не нашли город «{query}» в России. Город должен стоять первым в домашнем адресе, до первой запятой (например: Санкт-Петербург, ул. Типанова, д. 5А)."}
-            place = results[0]
+            if route is not None:
+                place = {"latitude": route.home_lat, "longitude": route.home_lon, "name": query}
+            else:
+                geo = await client.get("https://geocoding-api.open-meteo.com/v1/search",
+                                       params={"name": query, "count": 1, "language": "ru", "countryCode": "RU", "format": "json"})
+                geo.raise_for_status()
+                results = geo.json().get("results") or []
+                if not results:
+                    return {"available": False, "message": f"Не нашли город «{query}» в России. Город должен стоять первым в домашнем адресе, до первой запятой (например: Санкт-Петербург, ул. Типанова, д. 5А)."}
+                place = results[0]
             forecast = await client.get("https://api.open-meteo.com/v1/forecast", params={
                 "latitude": place["latitude"], "longitude": place["longitude"], "timezone": user.timezone or "Europe/Moscow",
                 "current": "temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,relative_humidity_2m",
@@ -163,7 +184,8 @@ async def get_weather_forecast(user: User) -> dict:
             forecast.raise_for_status()
             data = forecast.json()
     except Exception:
-        logger.exception("Не удалось получить погоду для %r", query)
+        # HTTP client exceptions can embed the full URL, including private home coordinates.
+        logger.warning("Weather service unavailable")
         return {"available": False, "message": "Сервис погоды временно недоступен. Попробуйте позже."}
 
     cur = data.get("current", {})
@@ -174,8 +196,8 @@ async def get_weather_forecast(user: User) -> dict:
     times = hourly.get("time", [])
     start = next((i for i, t in enumerate(times) if t[:13] >= now_key), 0) if times else 0
     hours = []
-    for i in range(start, min(start + 24, len(times)), 3):
-        hours.append({"time": times[i][11:16], "temperature": hourly["temperature_2m"][i],
+    for i in range(start, min(start + 72, len(times)), 3):
+        hours.append({"time": times[i][11:16], "at": times[i], "temperature": hourly["temperature_2m"][i],
                       "precip_prob": hourly["precipitation_probability"][i],
                       **weather_code_info(hourly["weather_code"][i])})
     daily = data.get("daily", {})
@@ -191,7 +213,7 @@ async def get_weather_forecast(user: User) -> dict:
                     "precipitation": cur.get("precipitation"), "wind": cur.get("wind_speed_10m"),
                     "humidity": cur.get("relative_humidity_2m"), **info},
         "advice": weather_advice(cur.get("temperature_2m"), cur.get("precipitation"), cur.get("wind_speed_10m"), code),
-        "hours": hours, "days": days,
+        "hours": hours[:8], "forecast_hours": hours, "days": days,
     }
 
 TRAVEL_NOTE = "Ориентировочное время в пути: {time} Актуальное время может отличаться."
@@ -202,14 +224,16 @@ def estimated_travel_minutes(db: Session, user: User, lesson) -> int | None:
     key = resolve_campus(getattr(lesson, "room", ""), getattr(lesson, "campus", ""))
     if not key:
         return None
-    row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=key).first()
+    row = db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=key).order_by(
+        EstimatedRoute.calculated_at.desc(), EstimatedRoute.id.desc()).first()
     if row and row.provider == "Geoapify" and row.address == user.home_address and row.travel_mode == user.travel_mode:
         return row.minutes
     return None
 
-def build_plan(db: Session, user: User, day: date) -> dict:
+def build_plan(db: Session, user: User, day: date, *, include_window_candidates: bool = False) -> dict:
     lessons = lessons_for_date(db, user, day)
-    windows = find_windows(lessons)
+    windows = find_windows(lessons, getattr(user, "min_window_minutes", 40) or 40,
+                           include_candidates=include_window_candidates)
     bag = bag_items(db, user, lessons)
     first = lessons[0] if lessons else None
     departure = None
@@ -229,6 +253,7 @@ def build_plan(db: Session, user: User, day: date) -> dict:
         "windows": windows, "bag": bag, "first_lesson": first.start_time if first else None,
         "departure_time": departure, "travel_minutes": travel_minutes, "travel_estimated": travel_estimated,
         "travel_text": TRAVEL_NOTE.format(time=format_travel_time(travel_minutes)) if travel_estimated else None,
+        "travel_fallback_text": None if travel_estimated else f"Резервное время: {format_travel_time(travel_minutes)}; Geoapify не подтвердил маршрут.",
         "disclaimer": "Время выхода рассчитано по ориентировочному времени в пути до корпуса; пробки и фактический транспорт не учитываются."
     }
 
@@ -450,7 +475,10 @@ def save_guap_schedule(db: Session, user: User, group_name: str, replace: bool =
         logger.warning("Расписание для группы %s не получено (пусто или ошибка сайта).", group_name)
         return []
     if replace:
-        deleted = db.query(Lesson).filter_by(user_id=user.id).delete()
+        old_ids = [row[0] for row in db.query(Lesson.id).filter_by(user_id=user.id, manually_edited=False).all()]
+        if old_ids:
+            db.query(ScheduleSuggestion).filter(ScheduleSuggestion.lesson_id.in_(old_ids)).delete(synchronize_session=False)
+        deleted = db.query(Lesson).filter_by(user_id=user.id, manually_edited=False).delete()
         logger.info("Удалено %d старых занятий пользователя %s.", deleted, user.id)
     markers = {}
     for _lessons in data.values():
@@ -480,6 +508,9 @@ def save_guap_schedule(db: Session, user: User, group_name: str, replace: bool =
                 continue
             seen.add(dedupe_key)
             week_parity = parse_week_parity(lesson.get("week", ""), lesson.get("week_class", ""))
+            manual = db.query(Lesson).filter_by(user_id=user.id, weekday=weekday, start_time=start_time, week_parity=week_parity, manually_edited=True).first()
+            if manual is not None:
+                continue
             row = Lesson(
                 user_id=user.id,
                 subject=lesson.get("subject") or "Занятие",
