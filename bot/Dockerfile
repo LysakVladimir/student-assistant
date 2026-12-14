@@ -6,5 +6,5 @@ RUN apt-get update \
     && pip install --no-cache-dir -r requirements.txt \
     && rm -rf /var/lib/apt/lists/*
 COPY bot/*.py ./
-COPY campus_catalog.py route_service.py ./
+COPY campus_catalog.py route_service.py food_places.py ./
 CMD ["python", "main.py"]

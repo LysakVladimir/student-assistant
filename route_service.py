@@ -42,10 +42,10 @@ def _request(url, params):
             return response.json()
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 429:
-                raise RouteUnavailable("Geoapify request limit reached; try later") from exc
-            raise RouteUnavailable("Geoapify service is unavailable") from exc
-        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
-            raise RouteUnavailable("Geoapify service is unavailable") from exc
+                raise RouteUnavailable("Geoapify request limit reached; try later") from None
+            raise RouteUnavailable("Geoapify service is unavailable") from None
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            raise RouteUnavailable("Geoapify service is unavailable") from None
 
 def _point(point):
     try:
@@ -68,9 +68,9 @@ def geocode_address(address):
 
 def route_minutes(start, destination, travel_mode):
     start, destination = _point(start), _point(destination)
-    if travel_mode not in {"personal", "public_transport"}:
+    if travel_mode not in {"personal", "public_transport", "walking"}:
         raise RouteUnavailable("Unknown travel mode")
-    mode = "drive" if travel_mode == "personal" else "transit"
+    mode = {"personal": "drive", "public_transport": "transit", "walking": "walk"}[travel_mode]
     params = {"waypoints": f"{start[0]},{start[1]}|{destination[0]},{destination[1]}", "mode": mode}
     data = _request(ROUTE_URL, params)
     try:
@@ -79,7 +79,7 @@ def route_minutes(start, destination, travel_mode):
             raise ValueError("invalid duration")
         return max(1, math.ceil(seconds / 60))
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        label = "public transport" if mode == "transit" else "car"
+        label = {"transit": "public transport", "drive": "car", "walk": "walking"}[mode]
         raise RouteUnavailable(f"Geoapify has no {label} route for these coordinates") from exc
 
 def estimate_all(address, travel_mode):

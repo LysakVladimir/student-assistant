@@ -2,8 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bot.geo import (CAMPUSES, campus_point, distance_m, first_with_campus, is_in_spb, resolve_campus,
-                     transport_code)
+from bot.geo import CAMPUSES, campus_point, distance_m, first_with_campus, is_in_spb, resolve_campus
 
 
 @pytest.mark.parametrize("text,key", [
@@ -39,9 +38,8 @@ def test_spb_check():
     assert not is_in_spb(0.0, 0.0)           # типичная «битая» геопозиция
 
 
-def test_distance_and_transport_and_url():
+def test_distance_between_campuses():
     assert distance_m(campus_point("lensoveta"), campus_point("gastello")) == pytest.approx(246, abs=5)
-    assert transport_code("personal") == "1" and transport_code("public_transport") == "2" and transport_code(None) == "2"
 
 
 

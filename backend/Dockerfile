@@ -6,6 +6,6 @@ RUN apt-get update \
     && pip install --no-cache-dir -r requirements.txt \
     && rm -rf /var/lib/apt/lists/*
 COPY backend/app ./app
-COPY campus_catalog.py route_service.py ./
+COPY campus_catalog.py route_service.py food_places.py ./
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

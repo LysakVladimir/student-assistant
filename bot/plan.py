@@ -2,6 +2,7 @@ import os
 from datetime import date, timedelta, datetime
 from app_models import Lesson, BagRule, EstimatedRoute
 from geo import first_with_campus, resolve_campus
+from food_places import food_for_campus
 from route_service import format_travel_time
 from notifications import local_now
 TYPES={"lecture":"лекция","seminar":"семинар","lab":"лабораторная","physical":"физкультура","exam":"экзамен","other":"занятие"}
@@ -13,9 +14,10 @@ def week_parity(on: date) -> str:
     ref = None
     raw = os.getenv("ODD_WEEK_REFERENCE", "").strip()
     if raw:
-        try: ref = date.fromisoformat(raw)
-        except ValueError: ref = None
+        ref = date.fromisoformat(raw)
     if ref is None:
+        if os.getenv("APP_ENVIRONMENT", "development") == "production":
+            raise RuntimeError("ODD_WEEK_REFERENCE must be a verified odd GUAP week date")
         year = on.year if on >= date(on.year, 9, 1) else on.year - 1
         ref = date(year, 9, 1)
     weeks = ((on - timedelta(days=on.weekday())) - (ref - timedelta(days=ref.weekday()))).days // 7
@@ -25,7 +27,8 @@ TRAVEL_NOTE="Ориентировочное время в пути: {time} Ак�
 
 def estimated_minutes(db, user, campus_key):
     """Время в пути до корпуса, сохранённое при смене домашнего адреса (None — нет данных или адрес/транспорт уже другие)."""
-    row=db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).first()
+    row=db.query(EstimatedRoute).filter_by(user_id=user.id, campus_key=campus_key).order_by(
+        EstimatedRoute.calculated_at.desc(), EstimatedRoute.id.desc()).first()
     if row and row.provider=="Geoapify" and row.address==user.home_address and row.travel_mode==user.travel_mode:
         return row.minutes
     return None
@@ -39,7 +42,9 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
     if not lessons:
         lines.append(NO_LESSONS_TEXT)
     else:
-        for l in lessons: lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room} {l.campus}")
+        for l in lessons:
+            teacher = f" · {l.teacher}" if getattr(l, "teacher", "") else ""
+            lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room} {l.campus}{teacher}")
     bag=set()
     for r in db.query(BagRule).filter_by(user_id=user.id, enabled=True).all():
         if r.match_type=="always" or any((r.match_type=="type" and l.lesson_type==r.match_value) or (r.match_type=="keyword" and r.match_value.lower() in l.subject.lower()) for l in lessons):
@@ -49,10 +54,18 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
         if l.lesson_type=="lab": bag.update(["методичка","тетрадь"])
         if l.lesson_type=="exam": bag.update(["студенческий билет","ручки"])
     lines += ["", "🎒 Рюкзак:", "• "+("\n• ".join(sorted(bag)) if bag else "правила не настроены")]
+    threshold = getattr(user, "min_window_minutes", 40) or 40
     windows=[]
     for a,b in zip(lessons,lessons[1:]):
         mins=int((datetime.strptime(b.start_time,"%H:%M")-datetime.strptime(a.end_time,"%H:%M")).total_seconds()/60)
-        if mins>=40: windows.append(f"{a.end_time}–{b.start_time} ({mins} мин.)")
+        if mins<threshold: continue
+        line=f"{a.end_time}–{b.start_time} ({mins} мин.)"
+        campus_key=resolve_campus(getattr(a,"room",""), getattr(a,"campus",""))
+        options=food_for_campus(campus_key, mins) if campus_key else []
+        if options:
+            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in options[:3])
+            line+=f"\n   🍽 Где поесть: {picks}"
+        windows.append(line)
     lines += ["", "🪟 Окна:", "• "+("\n• ".join(windows) if windows else "не обнаружены")]
     if lessons and include_departure:
         first=lessons[0]

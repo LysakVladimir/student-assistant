@@ -35,6 +35,109 @@ def test_first_summary_uses_estimate_without_mixing_prep():
     assert "сбор" not in text.lower()                  # время на сборы в сводке не участвует
     assert "Предположительно" in text and "геолокацию" in text
     assert first_due(SimpleNamespace(first_notification_time="07:30", timezone="Europe/Moscow"), date(2026, 12, 7)).strftime("%H:%M") == "07:30"
+
+
+def test_early_preparation_combines_summary_and_prevents_late_duplicate(tmp_path):
+    import subprocess
+    import os
+    database = tmp_path / "early.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "sqlite:///" + database.as_posix()
+    env["TELEGRAM_BOT_TOKEN"] = "123456:TEST"
+    script = '''
+import asyncio
+from datetime import datetime,timezone
+from app_models import Base,User,Lesson,EstimatedRoute,AgentNotification
+import main
+Base.metadata.create_all(main.engine)
+with main.Session() as db:
+    user=User(telegram_id=999,home_address="Test 1",travel_mode="personal",first_notification_time="07:00",buffer_minutes=10,prep_minutes=30)
+    db.add(user);db.flush()
+    db.add(Lesson(user_id=user.id,subject="Early",weekday=0,start_time="08:30",end_time="10:00",room="Б. Морская 67",week_parity="both"))
+    db.add(EstimatedRoute(user_id=user.id,campus_key="morskaya",minutes=70,home_lat=59.9,home_lon=30.3,address="Test 1",travel_mode="personal",provider="Geoapify"))
+    db.commit()
+class Bot:
+    def __init__(self): self.messages=[]
+    async def send_message(self,uid,text,**kwargs): self.messages.append(text)
+bot=Bot()
+async def run():
+    await main.send_study_notifications(bot,datetime(2026,12,7,3,40,tzinfo=timezone.utc))
+    assert len(bot.messages)==1 and "Early" in bot.messages[0] and "Пора собираться" in bot.messages[0]
+    await main.send_study_notifications(bot,datetime(2026,12,7,4,0,tzinfo=timezone.utc))
+    assert len(bot.messages)==1
+    with main.Session() as db: assert db.query(AgentNotification).count()==2
+asyncio.run(run())
+'''
+    result = subprocess.run([sys.executable, "-c", script], env=env,
+                            cwd=Path(__file__).resolve().parents[1] / "bot", capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_evening_bag_reminder_is_once_per_day(tmp_path):
+    import subprocess
+    import os
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "sqlite:///" + (tmp_path / "evening.db").as_posix()
+    env["TELEGRAM_BOT_TOKEN"] = "123456:TEST"
+    script = '''
+import asyncio
+from datetime import datetime,timezone
+from app_models import Base,User,Lesson,AgentNotification
+import main
+Base.metadata.create_all(main.engine)
+with main.Session() as db:
+    user=User(telegram_id=998,evening_reminder_time="20:00")
+    db.add(user);db.flush()
+    db.add(Lesson(user_id=user.id,subject="Tuesday class",weekday=1,start_time="09:00",end_time="10:00"))
+    db.commit()
+class Bot:
+    def __init__(self): self.messages=[]
+    async def send_message(self,uid,text,**kwargs): self.messages.append(text)
+bot=Bot()
+async def run():
+    now=datetime(2026,12,7,17,0,tzinfo=timezone.utc)
+    await main.send_study_notifications(bot,now)
+    await main.send_study_notifications(bot,now)
+    assert len(bot.messages)==1 and "Вещи на завтра" in bot.messages[0]
+    with main.Session() as db: assert db.query(AgentNotification).filter_by(kind="study_bag_evening").count()==1
+asyncio.run(run())
+'''
+    result = subprocess.run([sys.executable, "-c", script], env=env,
+                            cwd=Path(__file__).resolve().parents[1] / "bot", capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_evening_bag_includes_umbrella_for_wet_walk(tmp_path):
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "sqlite:///" + (tmp_path / "evening-wet.db").as_posix()
+    env["TELEGRAM_BOT_TOKEN"] = "123456:TEST"
+    script = '''
+import asyncio
+from datetime import datetime,timezone
+from app_models import Base,User,Lesson,EstimatedRoute
+import main
+Base.metadata.create_all(main.engine)
+with main.Session() as db:
+    user=User(telegram_id=999,evening_reminder_time="20:00",travel_mode="walking",home_address="Test street 1")
+    db.add(user);db.flush()
+    db.add(Lesson(user_id=user.id,subject="Tuesday class",weekday=1,start_time="09:00",end_time="10:00",room="Большая Морская, 67"))
+    db.add(EstimatedRoute(user_id=user.id,campus_key="morskaya",minutes=30,home_lat=59.0,home_lon=30.0,address=user.home_address,travel_mode="walking"))
+    db.commit()
+class Bot:
+    def __init__(self): self.messages=[]
+    async def send_message(self,uid,text,**kwargs): self.messages.append(text)
+async def weather(*args,**kwargs):
+    return {"available":True,"forecast_hours":[{"at":"2026-12-08T08:20:00","precip_prob":90,"icon":"🌧️"}]}
+main.backend_post=weather
+bot=Bot()
+async def run():
+    await main.send_study_notifications(bot,datetime(2026,12,7,17,0,tzinfo=timezone.utc))
+    assert len(bot.messages)==1 and "положите зонт" in bot.messages[0]
+asyncio.run(run())
+'''
+    result = subprocess.run([sys.executable, "-c", script], env=env,
+                            cwd=Path(__file__).resolve().parents[1] / "bot", capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 import os
 import subprocess
 
