@@ -31,7 +31,8 @@ async def _walking_transfer(first: str, second: str) -> int | None:
 
 
 async def refine_windows(windows: list[dict], threshold: int) -> list[dict]:
-    """Keep only windows with enough time after the best available transfer estimate."""
+    """Keep windows with enough time after transfer; short windows stay if a shop fits."""
+    from food_places import window_food_options
     result = []
     checked_pairs = set()
     for window in windows:
@@ -43,6 +44,10 @@ async def refine_windows(windows: list[dict], threshold: int) -> list[dict]:
                 window = {**window, "transfer_minutes": walking + 5,
                           "transfer_source": "Geoapify walk + 5 min reserve"}
                 window["available_minutes"] = max(0, window["minutes"] - window["transfer_minutes"])
-        if window.get("available_minutes", window["minutes"]) >= threshold:
+        available = window.get("available_minutes", window["minutes"])
+        options = window_food_options(first, available, threshold=threshold) if first else {"mode": None, "places": [], "shops": []}
+        window = {**window, "food": options["places"], "shops": options.get("shops", []),
+                  "food_mode": options["mode"], "window_threshold": threshold}
+        if available >= threshold or options["mode"] in {"shop", "both"}:
             result.append(window)
     return result

@@ -50,6 +50,30 @@ def test_three_estimates_use_same_origin(monkeypatch):
     assert all(a == point and mode == "public_transport" for a, _, mode in calls)
 
 
+def test_motorized_route_time_is_cut_by_quarter(monkeypatch):
+    """Geoapify завышает время в пути; для транспорта и авто результат уменьшаем на 25%."""
+    import route_service
+    monkeypatch.setenv("GEOAPIFY_API_KEY", "test-key")
+
+    def reply(url, params, timeout):
+        # 4260 секунд = 71 минута; с поправкой 71 * 0.75 = 53.25 → 53
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"features": [{"properties": {"time": 4260}}]})
+
+    monkeypatch.setattr(route_service.httpx, "get", reply)
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "public_transport") == 53
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "personal") == 53
+    # пеший маршрут не режем: Geoapify считает его по пешеходной сетке, ожидания там нет
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "walking") == 71
+
+
+def test_short_motorized_route_never_drops_below_one_minute(monkeypatch):
+    import route_service
+    monkeypatch.setenv("GEOAPIFY_API_KEY", "test-key")
+    monkeypatch.setattr(route_service.httpx, "get", lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"features": [{"properties": {"time": 60}}]}))
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "personal") == 1
+
+
 def test_coordinate_route_uses_geoapify(monkeypatch):
     import route_service
     monkeypatch.setenv("GEOAPIFY_API_KEY", "test-key")
@@ -58,9 +82,9 @@ def test_coordinate_route_uses_geoapify(monkeypatch):
         calls.append((url, params))
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"features": [{"properties": {"time": 2701}}]})
     monkeypatch.setattr(route_service.httpx, "get", reply)
-    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "public_transport") == 46
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "public_transport") == 35
     assert calls[0][1]["mode"] == "transit"
-    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "personal") == 46
+    assert route_service.route_minutes((59.9, 30.3), campus_point("morskaya"), "personal") == 35
     assert calls[1][1]["mode"] == "drive"
     monkeypatch.setattr(route_service.httpx, "get", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()))
     with pytest.raises(RouteUnavailable):

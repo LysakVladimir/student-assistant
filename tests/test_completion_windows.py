@@ -14,7 +14,10 @@ def test_window_excludes_intercampus_transfer_and_respects_threshold():
     assert window["minutes"]==120
     assert window["transfer_minutes"]>0
     assert window["available_minutes"]==120-window["transfer_minutes"]
-    assert find_windows([a,b],threshold=window["available_minutes"]+1)==[]
+    # Окно ниже порога всё равно показывается, если в нём есть куда сходить за перекусом
+    # (режим «shop»), но без include_candidates слишком короткое окно отбрасывается.
+    short=find_windows([a,b],threshold=window["available_minutes"]+1)
+    assert len(short)==1 and short[0]["food_mode"]=="shop"
     assert len(find_windows([a,b],threshold=window["available_minutes"]+1,include_candidates=True))==1
 
 
@@ -75,9 +78,12 @@ def test_window_transfer_uses_cached_walking_route_and_fallback(monkeypatch):
     assert len(calls)==1 and calls[0][2]=="walking"
     assert first[0]["transfer_minutes"]==40 and first[0]["available_minutes"]==30
     assert first[0]["transfer_source"]=="Geoapify walk + 5 min reserve"
-    assert second==[]
+    # 30 минут при пороге 40 — ниже порога, но магазин рядом влезает → режим shop
+    assert len(second)==1 and second[0]["food_mode"]=="shop"
     monkeypatch.delenv("GEOAPIFY_API_KEY")
-    assert asyncio.run(refine_windows(rows,40))==rows
+    fallback=asyncio.run(refine_windows(rows,40))
+    # Без Geoapify переезд остаётся 20 мин → доступно 50 > 40 → режим food
+    assert fallback[0]["transfer_minutes"]==20 and fallback[0]["food_mode"]=="food"
 
 
 def test_window_transfer_limits_distinct_pairs_per_plan(monkeypatch):

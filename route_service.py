@@ -11,6 +11,11 @@ ROUTE_URL = "https://api.geoapify.com/v1/routing"
 _lock = threading.Lock()
 _last_request = 0.0
 
+# Geoapify завышает время в пути (закладывает ожидание транспорта и пробки «с запасом»).
+# По факту дорога занимает примерно на четверть меньше, поэтому результат уменьшаем на 25%.
+# 0.75 — «резать на 25%»; поставьте 1.0, чтобы вернуть исходные значения.
+GEOAPIFY_TIME_FACTOR = 0.75
+
 class RouteUnavailable(Exception):
     pass
 
@@ -77,7 +82,12 @@ def route_minutes(start, destination, travel_mode):
         seconds = float(data["features"][0]["properties"]["time"])
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError("invalid duration")
-        return max(1, math.ceil(seconds / 60))
+        minutes = max(1, math.ceil(seconds / 60))
+        # Пешую оценку не трогаем: Geoapify считает её по пешеходной сетке, ожидания там нет.
+        # Завышение касается транспорта и авто (ожидание, пробки), поэтому режем только их.
+        if mode in {"transit", "drive"}:
+            minutes = max(1, int(math.floor(minutes * GEOAPIFY_TIME_FACTOR + 0.5)))
+        return minutes
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         label = {"transit": "public transport", "drive": "car", "walk": "walking"}[mode]
         raise RouteUnavailable(f"Geoapify has no {label} route for these coordinates") from exc

@@ -47,7 +47,7 @@ def lessons_for_date(db: Session, user: User, day: date) -> list[Lesson]:
 
 def find_windows(lessons: list[Lesson], threshold: int = 40, include_candidates: bool = False) -> list[dict]:
     from campus_catalog import resolve_campus, campus_point
-    from food_places import food_for_campus
+    from food_places import window_food_options
     windows = []
     for first, second in zip(lessons, lessons[1:]):
         start = datetime.strptime(first.end_time, "%H:%M")
@@ -66,13 +66,16 @@ def find_windows(lessons: list[Lesson], threshold: int = 40, include_candidates:
             h = math.sin(dlat/2)**2 + math.cos(math.radians(a[0]))*math.cos(math.radians(b[0]))*math.sin(dlon/2)**2
             transfer = math.ceil(2*6371*math.asin(math.sqrt(h))/4*60) + 5
         available = max(0, minutes - transfer)
-        if available >= threshold or (include_candidates and minutes >= threshold):
-            # Кормим рядом с тем корпусом, где студент находится в окне (корпус первой пары).
+        # Окно показываем, если оно не меньше порога ИЛИ в нём есть куда сходить
+        # за перекусом (короткое окно — только магазины).
+        options = window_food_options(first_key, available, threshold=threshold) if first_key else {"mode": None, "places": [], "shops": []}
+        if available >= threshold or options["mode"] in {"shop", "both"}:
             windows.append({"from": first.end_time, "to": second.start_time, "minutes": minutes,
                             "transfer_minutes": transfer, "available_minutes": available,
                             "campus_key": first_key, "next_campus_key": second_key,
                             "transfer_source": "rough walking distance" if transfer else None,
-                            "food": food_for_campus(first_key, available) if first_key else []})
+                            "food": options["places"], "shops": options.get("shops", []),
+                            "food_mode": options["mode"], "window_threshold": threshold})
     return windows
 
 def bag_items(db: Session, user: User, lessons: list[Lesson]) -> list[str]:
@@ -515,6 +518,12 @@ def save_guap_schedule(db: Session, user: User, group_name: str, replace: bool =
             manual = db.query(Lesson).filter_by(user_id=user.id, weekday=weekday, start_time=start_time, week_parity=week_parity, manually_edited=True).first()
             if manual is not None:
                 continue
+            from campus_catalog import split_location
+            room, campus = split_location(lesson.get("location", ""))
+            department = (lesson.get("department", "") or "").strip()
+            notes = "Спарсено из расписания ГУАП, группа " + group_name
+            if department:
+                notes += "; кафедра: " + department
             row = Lesson(
                 user_id=user.id,
                 subject=lesson.get("subject") or "Занятие",
@@ -522,11 +531,11 @@ def save_guap_schedule(db: Session, user: User, group_name: str, replace: bool =
                 weekday=weekday,
                 start_time=start_time,
                 end_time=end_time,
-                room=lesson.get("location", "") or "",
-                campus=lesson.get("department", "") or "",
+                room=room,
+                campus=campus,
                 teacher=(lesson.get("teacher", "") or "")[:180],
                 week_parity=week_parity,
-                notes=("Спарсено из расписания ГУАП, группа " + group_name),
+                notes=notes,
                 active=True,
             )
             db.add(row)

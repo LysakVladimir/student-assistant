@@ -105,8 +105,10 @@ def test_lesson_api_round_trips_teacher(client):
 
 def test_plan_exposes_teacher(client):
     http, _ = client
+    from datetime import date
+    today_weekday = date.today().weekday()
     http.post("/api/lessons", headers=HEADERS, json={
-        "subject": "Физика", "lesson_type": "lecture", "weekday": 0, "start_time": "09:30",
+        "subject": "Физика", "lesson_type": "lecture", "weekday": today_weekday, "start_time": "09:30",
         "end_time": "11:00", "teacher": "Турнецкая Е.Л.", "week_parity": "both"})
     plan = http.get("/api/plan", headers=HEADERS).json()
     assert plan["lessons"][0]["teacher"] == "Турнецкая Е.Л."

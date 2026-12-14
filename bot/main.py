@@ -67,6 +67,26 @@ def ensure_schema() -> None:
     if "teacher" not in columns:
         with engine.begin() as connection:
             connection.execute(text("ALTER TABLE lessons ADD COLUMN teacher VARCHAR(180) NOT NULL DEFAULT ''"))
+    # Старые записи ГУАП: room = "52-35 (Б. Морская 67)", campus = "Кафедра 41".
+    # Раскладываем на аудиторию и канонический корпус, кафедру уводим в notes.
+    if {"room", "campus", "notes"} <= columns:
+        from campus_catalog import split_location
+        with engine.begin() as connection:
+            rows = connection.execute(text("SELECT id, room, campus, notes FROM lessons")).fetchall()
+            for lesson_id, room, campus, notes in rows:
+                room, campus = room or "", campus or ""
+                if "(" not in room and "кафедр" not in campus.lower():
+                    continue
+                new_room, new_campus = split_location(room)
+                if not new_room and not new_campus:
+                    continue
+                new_notes = notes or ""
+                if campus.strip() and "кафедра" not in new_notes.lower():
+                    new_notes = (new_notes + ("; " if new_notes else "") + "кафедра: " + campus.strip())[:4000]
+                connection.execute(
+                    text("UPDATE lessons SET room=:room, campus=:campus, notes=:notes WHERE id=:id"),
+                    {"room": new_room[:80], "campus": new_campus[:180], "notes": new_notes, "id": lesson_id},
+                )
 
 
 def ensure_user(db, tg_user) -> User:

@@ -57,3 +57,32 @@ with engine.connect() as c:
 '''
     result=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True)
     assert result.returncode==0,result.stderr
+
+
+def test_migration_splits_room_and_campus_from_old_guap_rows(tmp_path):
+    env = os.environ.copy()
+    env["DATABASE_URL"] = "sqlite:///" + (tmp_path / "old-locations.db").as_posix()
+    code = '''
+from sqlalchemy import create_engine, text
+from backend.app.config import settings
+engine = create_engine(settings.database_url)
+with engine.begin() as c:
+    c.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, telegram_id BIGINT, travel_mode VARCHAR(30))"))
+    c.execute(text("CREATE TABLE lessons (id INTEGER PRIMARY KEY, user_id INTEGER, subject VARCHAR(180), weekday INTEGER, start_time VARCHAR(5), end_time VARCHAR(5), room VARCHAR(80), campus VARCHAR(180), notes TEXT)"))
+    c.execute(text("CREATE TABLE estimated_routes (id INTEGER PRIMARY KEY, user_id INTEGER, campus_key VARCHAR(40), minutes INTEGER)"))
+    c.execute(text("INSERT INTO users VALUES (1, 123, 'personal')"))
+    c.execute(text("INSERT INTO lessons (id,user_id,subject,weekday,start_time,end_time,room,campus,notes) VALUES (1,1,'Physics',0,'09:00','10:00','52-35 (Б. Морская 67)','Кафедра 41','')"))
+    c.execute(text("INSERT INTO lessons (id,user_id,subject,weekday,start_time,end_time,room,campus,notes) VALUES (2,1,'Math',1,'09:00','10:00','11-11','Б. Морская, 67','')"))
+from backend.app.migrations import apply_migrations
+apply_migrations()
+apply_migrations()
+with engine.connect() as c:
+    row = c.execute(text("SELECT room, campus, notes FROM lessons WHERE id=1")).first()
+    assert row.room == '52-35', row
+    assert row.campus == 'Б. Морская, 67', row
+    assert 'кафедра' in (row.notes or '').lower(), row
+    row2 = c.execute(text("SELECT room, campus FROM lessons WHERE id=2")).first()
+    assert (row2.room, row2.campus) == ('11-11', 'Б. Морская, 67'), row2
+'''
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

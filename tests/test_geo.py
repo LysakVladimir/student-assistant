@@ -49,3 +49,14 @@ def test_first_with_campus_skips_lessons_without_building():
     lesson, key = first_with_campus([online, onsite])
     assert lesson is onsite and key == "gastello"
     assert first_with_campus([online]) is None
+
+
+def test_split_location_splits_room_and_campus():
+    from campus_catalog import split_location
+    assert split_location("52-35 (Б. Морская 67)") == ("52-35", "Б. Морская, 67")
+    assert split_location("спортзал (Ленсовета 14)") == ("спортзал", "Ленсовета, 14")
+    assert split_location("12-03 (Гастелло 15)") == ("12-03", "Гастелло, 15")
+    assert split_location("Б.Морская, 67 – 11-11") == ("11-11", "Б. Морская, 67")
+    assert split_location("(вне сетки)") == ("", "")
+    assert split_location("") == ("", "")
+    assert split_location("305") == ("305", "")

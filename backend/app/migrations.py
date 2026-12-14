@@ -8,7 +8,7 @@ from sqlalchemy import inspect, text
 from .db import Base, engine
 from . import models  # register every mapped table before create_all
 
-SCHEMA_VERSION = "2026_12_14_lesson_teacher_v10"
+SCHEMA_VERSION = "2026_12_15_lesson_location_split_v11"
 logger = logging.getLogger(__name__)
 
 
@@ -34,6 +34,37 @@ def _ensure_user_settings_columns() -> None:
             connection.execute(text("ALTER TABLE users ADD COLUMN first_notification_time VARCHAR(5) NOT NULL DEFAULT '07:00'"))
         # Раньше travel_mode принимал любую строку; теперь допустимы только два значения.
         connection.execute(text("UPDATE users SET travel_mode='public_transport' WHERE travel_mode IS NULL OR travel_mode NOT IN ('public_transport','personal','walking')"))
+
+
+def _normalize_lesson_locations() -> None:
+    """Старые занятия из ГУАП хранили «52-35 (Б. Морская 67)» в room и кафедру в campus.
+
+    Раскладываем: room — только аудитория («52-35»), campus — каноническое имя
+    корпуса («Б. Морская, 67»), кафедра уходит в notes. Идемпотентно.
+    """
+    from campus_catalog import split_location
+    columns = {c["name"] for c in inspect(engine).get_columns("lessons")}
+    if not {"room", "campus", "notes"} <= columns:
+        return
+    with engine.begin() as connection:
+        rows = connection.execute(text("SELECT id, room, campus, notes FROM lessons")).fetchall()
+        for lesson_id, room, campus, notes in rows:
+            room = room or ""
+            campus = campus or ""
+            looks_old = "(" in room or "кафедр" in campus.lower()
+            if not looks_old:
+                continue
+            new_room, new_campus = split_location(room)
+            if not new_room and not new_campus:
+                continue
+            new_notes = notes or ""
+            department = campus.strip()
+            if department and "кафедра" not in new_notes.lower():
+                new_notes = (new_notes + ("; " if new_notes else "") + "кафедра: " + department)[:4000]
+            connection.execute(
+                text("UPDATE lessons SET room=:room, campus=:campus, notes=:notes WHERE id=:id"),
+                {"room": new_room[:80], "campus": new_campus[:180], "notes": new_notes, "id": lesson_id},
+            )
 
 
 def apply_migrations() -> None:
@@ -75,5 +106,6 @@ def apply_migrations() -> None:
         if "provider" not in route_columns:
             with engine.begin() as connection:
                 connection.execute(text("ALTER TABLE estimated_routes ADD COLUMN provider VARCHAR(30) NOT NULL DEFAULT 'legacy'"))
+    _normalize_lesson_locations()
     with engine.begin() as connection:
         connection.execute(text("INSERT INTO schema_migrations (version) VALUES (:version)"), {"version": SCHEMA_VERSION})

@@ -12,7 +12,7 @@ from .schemas import UserPatch, LessonIn, BagRuleIn, LessonParseIn, ChatSettings
 from .config import settings
 from route_service import RouteUnavailable, estimate_all
 from campus_catalog import CAMPUSES
-from food_places import food_for_campus
+from food_places import food_for_campus, window_food_options
 from .security import current_user
 from .services import build_plan, save_guap_schedule, current_week_parity, get_weather_forecast
 from .weather_policy import apply_weather
@@ -325,12 +325,20 @@ async def windows(day: str = "today", db: Session = Depends(get_db), user: User 
     return result
 
 @app.get("/api/food")
-def food(campus_key: str | None = None, available_minutes: int | None = None):
-    """Где поесть рядом с корпусом. Без campus_key — по всем трём корпусам."""
+def food(campus_key: str | None = None, available_minutes: int | None = None, threshold: int | None = None):
+    """Где поесть рядом с корпусом. Без campus_key — по всем трём корпусам.
+
+    available_minutes задан: окно > порога — заведения, == порога — граничное
+    (и заведения, и магазины), < порога — только магазины.
+    """
     if campus_key:
         if campus_key not in CAMPUSES:
             raise HTTPException(404, "Неизвестный корпус")
-        return {campus_key: food_for_campus(campus_key, available_minutes)}
+        if available_minutes is not None:
+            return {campus_key: window_food_options(campus_key, available_minutes, threshold=threshold)}
+        return {campus_key: food_for_campus(campus_key)}
+    if available_minutes is not None:
+        return {key: window_food_options(key, available_minutes, threshold=threshold) for key in CAMPUSES}
     return {key: food_for_campus(key) for key in CAMPUSES}
 
 @app.post("/api/agent/chat")

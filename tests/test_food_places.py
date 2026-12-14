@@ -16,7 +16,10 @@ from backend.app import main  # noqa: E402
 from backend.app.db import Base  # noqa: E402
 from backend.app.services import find_windows  # noqa: E402
 from campus_catalog import CAMPUSES  # noqa: E402
-from food_places import FOOD_PLACES, eat_trip_minutes, food_for_campus  # noqa: E402
+from food_places import (  # noqa: E402
+    FOOD_PLACES, SHOPS, eat_trip_minutes, food_for_campus, shop_trip_minutes,
+    shops_for_campus, window_food_options,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADERS = {"X-Dev-Telegram-Id": "888"}
@@ -62,37 +65,103 @@ def test_food_for_campus_handles_unknown_or_missing_campus():
     assert food_for_campus("нет-такого") == []
 
 
+def test_every_campus_has_two_or_three_shops():
+    assert set(SHOPS) == set(CAMPUSES)
+    for campus, shops in SHOPS.items():
+        assert 2 <= len(shops) <= 3, campus
+        names = [s["name"] for s in shops]
+        assert len(names) == len(set(names)), f"дубли магазинов в {campus}"
+        for shop in shops:
+            assert shop["name"] and shop["kind"] and shop["address"] and shop["hours"]
+            assert 1 <= shop["walk_minutes"] <= 10
+        assert [s["walk_minutes"] for s in shops] == sorted(s["walk_minutes"] for s in shops)
+
+
+def test_shops_for_campus_filters_by_available_window():
+    # Цикл магазина = ходьба туда-обратно + 10 минут: 2 мин → 14, 4 мин → 18
+    assert [s["trip_minutes"] for s in shops_for_campus("lensoveta")] == [14, 14, 18]
+    assert [s["name"] for s in shops_for_campus("lensoveta", 14)] == ["Булочная", "Ермолино"]
+    assert len(shops_for_campus("lensoveta", 18)) == 3
+    assert shops_for_campus("lensoveta", 13) == []
+    assert shops_for_campus(None) == []
+
+
+def test_shop_trip_is_walk_both_ways_plus_shop_minutes():
+    assert shop_trip_minutes({"walk_minutes": 3}) == 16      # 3*2 + 10
+
+
+def test_window_food_options_switches_mode_at_threshold():
+    # > 40 минут — заведения
+    long = window_food_options("lensoveta", 60)
+    assert long["mode"] == "food"
+    assert long["places"][0]["name"] == "Чисто по-Питерски"
+    assert long["shops"] == []
+
+    # ровно 40 (граничное окно) — и заведения, и магазины
+    at40 = window_food_options("lensoveta", 40)
+    assert at40["mode"] == "both"
+    assert at40["places"][0]["name"] == "Чисто по-Питерски"
+    assert all(p["kind"] in {"пекарня", "магазин", "супермаркет"} for p in at40["shops"])
+    assert len(at40["shops"]) >= 2
+
+    # меньше порога — только магазины
+    below = window_food_options("lensoveta", 30, threshold=40)
+    assert below["mode"] == "shop"
+    assert below["places"] == below["shops"]
+    assert all(p["kind"] in {"пекарня", "магазин", "супермаркет"} for p in below["places"])
+
+    # свой порог: окно == порогу -> both, чуть меньше -> shop
+    assert window_food_options("lensoveta", 30, threshold=30)["mode"] == "both"
+    assert window_food_options("lensoveta", 29, threshold=30)["mode"] == "shop"
+
+    # короткое окно 15 минут: у Ленсовета магазин в 2 минутах (14 мин цикла) влезает
+    short = window_food_options("lensoveta", 15)
+    assert short["mode"] == "shop"
+    assert short["places"][0]["name"] == "Булочная"
+
+    # слишком короткое окно — ничего
+    assert window_food_options("lensoveta", 5) == {"mode": None, "places": [], "shops": []}
+    assert window_food_options(None, 60) == {"mode": None, "places": [], "shops": []}
+
+
 def test_eat_trip_is_walk_both_ways_plus_meal():
     assert eat_trip_minutes({"walk_minutes": 4}) == 23      # 4*2 + 15
     assert eat_trip_minutes({"walk_minutes": 4}, meal_minutes=20) == 28
 
 
 def test_windows_attach_food_for_the_campus_student_is_in():
-    # Окно в корпусе на Ленсовета, 14 — еда должна быть оттуда, а не от Гастелло
+    # Окно 120 минут (>40) — заведения у корпуса, где студент в окне
     a = SimpleNamespace(end_time="10:00", room="Ленсовета 14", campus="")
     b = SimpleNamespace(start_time="12:00", room="Ленсовета 14", campus="")
     window = find_windows([a, b], threshold=40)[0]
     assert window["campus_key"] == "lensoveta"
+    assert window["food_mode"] == "food"
     names = [p["name"] for p in window["food"]]
     assert "Чисто по-Питерски" in names
     assert all(p["walk_minutes"] <= 10 for p in window["food"])
 
 
-def test_short_window_offers_no_place():
-    # У Гастелло ближайшая точка в 3 минутах: 3*2 + 15 = 21 минута на весь цикл.
-    a = SimpleNamespace(end_time="10:00", room="Гастелло 15", campus="")
-    b = SimpleNamespace(start_time="10:20", room="Гастелло 15", campus="")
-    window = find_windows([a, b], threshold=20)[0]
-    assert window["minutes"] == 20
-    assert window["food"] == []          # 20 минут не хватает даже на ближайшую
+def test_short_window_offers_shop_not_restaurant():
+    # Окно меньше порога: только магазины, без заведений.
+    options = window_food_options("gastello", 30, threshold=40)
+    assert options["mode"] == "shop"
+    assert options["places"][0]["name"] == "Белорусский дворик"
+    assert all(p["trip_minutes"] <= 30 for p in options["places"])
+    assert all(p["kind"] in {"магазин", "пекарня", "супермаркет"} for p in options["places"])
 
-    # А 21 минуты уже хватает: первая — ближайшая, все укладываются в цикл
-    b2 = SimpleNamespace(start_time="10:21", room="Гастелло 15", campus="")
-    longer = find_windows([a, b2], threshold=20)[0]
-    assert longer["food"][0]["name"] == "Белые ночи"
-    assert longer["food"][0]["trip_minutes"] == 21
-    assert all(p["trip_minutes"] <= 21 for p in longer["food"])
-    assert [p["walk_minutes"] for p in longer["food"]] == sorted(p["walk_minutes"] for p in longer["food"])
+    # Граничное окно (== порогу): и заведения, и магазины
+    a = SimpleNamespace(end_time="10:00", room="Гастелло 15", campus="")
+    b = SimpleNamespace(start_time="10:30", room="Гастелло 15", campus="")
+    at30 = find_windows([a, b], threshold=30)[0]
+    assert at30["food_mode"] == "both"
+    assert at30["food"][0]["name"] == "Белые ночи"
+    assert at30["shops"][0]["name"] == "Белорусский дворик"
+
+    # Окно больше порога — заведения
+    b3 = SimpleNamespace(start_time="10:41", room="Гастелло 15", campus="")
+    over40 = find_windows([a, b3], threshold=40)[0]
+    assert over40["food_mode"] == "food"
+    assert over40["food"][0]["name"] == "Белые ночи"
 
 
 def test_window_without_campus_has_no_food():
@@ -125,8 +194,13 @@ def test_food_endpoint_lists_all_campuses():
             assert list(single) == ["gastello"]
             assert single["gastello"][0]["name"] == "Белые ночи"
 
-            filtered = client.get("/api/food", params={"campus_key": "lensoveta", "available_minutes": 17}).json()
-            assert [p["name"] for p in filtered["lensoveta"]] == ["Чисто по-Питерски"]
+            filtered = client.get("/api/food", params={"campus_key": "lensoveta", "available_minutes": 30}).json()
+            assert filtered["lensoveta"]["mode"] == "shop"
+            assert filtered["lensoveta"]["places"][0]["name"] == "Булочная"
+
+            long_window = client.get("/api/food", params={"campus_key": "lensoveta", "available_minutes": 60}).json()
+            assert long_window["lensoveta"]["mode"] == "food"
+            assert "Чисто по-Питерски" in [p["name"] for p in long_window["lensoveta"]["places"]]
 
             assert client.get("/api/food", params={"campus_key": "unknown"}).status_code == 404
     finally:
@@ -159,3 +233,61 @@ def test_bot_plan_mentions_food_in_window():
     text = plan_text(DB(), user, target_date=__import__("datetime").date(2026, 12, 14), include_departure=False)
     assert "Где поесть" in text
     assert "Чисто по-Питерски" in text
+
+
+def test_bot_plan_offers_shops_for_short_window():
+    """Короткое окно (≤40 мин) — бот предлагает магазин, а не заведение."""
+    sys.path.insert(0, str(ROOT / "bot"))
+    from plan import plan_text
+
+    class Query:
+        def __init__(self, rows): self.rows = rows
+        def filter_by(self, **kwargs): return self
+        def order_by(self, *args): return self
+        def all(self): return self.rows
+
+    lessons = [SimpleNamespace(start_time="10:00", end_time="11:30", subject="Физика", lesson_type="lecture",
+                               room="Ленсовета 14", campus="", week_parity="both", teacher=""),
+               SimpleNamespace(start_time="12:00", end_time="13:30", subject="Химия", lesson_type="lecture",
+                               room="Ленсовета 14", campus="", week_parity="both", teacher="")]
+    user = SimpleNamespace(id=1, min_window_minutes=40, travel_minutes=30, buffer_minutes=10, prep_minutes=20,
+                           home_address="", travel_mode="public_transport")
+
+    class DB:
+        def query(self, model):
+            from app_models import Lesson
+            return Query(lessons if model is Lesson else [])
+
+    text = plan_text(DB(), user, target_date=__import__("datetime").date(2026, 12, 14), include_departure=False)
+    assert "Магазины рядом" in text
+    assert "Булочная" in text
+    assert "Где поесть" not in text
+
+
+def test_bot_plan_offers_both_at_boundary_window():
+    """Граничное окно (== порогу) — бот предлагает и заведения, и магазины."""
+    sys.path.insert(0, str(ROOT / "bot"))
+    from plan import plan_text
+
+    class Query:
+        def __init__(self, rows): self.rows = rows
+        def filter_by(self, **kwargs): return self
+        def order_by(self, *args): return self
+        def all(self): return self.rows
+
+    lessons = [SimpleNamespace(start_time="10:00", end_time="11:30", subject="Физика", lesson_type="lecture",
+                               room="Ленсовета 14", campus="", week_parity="both", teacher=""),
+               SimpleNamespace(start_time="12:10", end_time="13:40", subject="Химия", lesson_type="lecture",
+                               room="Ленсовета 14", campus="", week_parity="both", teacher="")]
+    user = SimpleNamespace(id=1, min_window_minutes=40, travel_minutes=30, buffer_minutes=10, prep_minutes=20,
+                           home_address="", travel_mode="public_transport")
+
+    class DB:
+        def query(self, model):
+            from app_models import Lesson
+            return Query(lessons if model is Lesson else [])
+
+    text = plan_text(DB(), user, target_date=__import__("datetime").date(2026, 12, 14), include_departure=False)
+    assert "Времени не так уж и много" in text
+    assert "можно сходить покушать" in text
+    assert "магазин за перекусом" in text

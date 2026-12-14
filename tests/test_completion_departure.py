@@ -37,11 +37,12 @@ async def check():
         user=db.query(User).filter_by(telegram_id=901).one()
         future=(datetime.now(main.user_zone(user.timezone))+timedelta(minutes=10)).isoformat()
         note=db.query(AgentNotification).filter_by(kind="study_departure").one()
-        note.dedupe_key=f"study:departure:{user.id}:{date.today().isoformat()}"
+        today = datetime.now(main.user_zone("Europe/Moscow")).date()
+        note.dedupe_key=f"study:departure:{user.id}:{today.isoformat()}"
         note.content=json.dumps({"state":"pending","leave":future})
         db.commit()
     class Call:
-        data=f"departure:snooze:{date.today().isoformat()}"
+        data=f"departure:snooze:{datetime.now(main.user_zone('Europe/Moscow')).date().isoformat()}"
         from_user=SimpleNamespace(id=901)
         def __init__(self): self.answers=[]
         async def answer(self,text,**kwargs): self.answers.append(text)

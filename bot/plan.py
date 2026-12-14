@@ -2,7 +2,8 @@ import os
 from datetime import date, timedelta, datetime
 from app_models import Lesson, BagRule, EstimatedRoute
 from geo import first_with_campus, resolve_campus
-from food_places import food_for_campus
+from campus_catalog import split_location
+from food_places import window_food_options
 from route_service import format_travel_time
 from notifications import local_now
 TYPES={"lecture":"лекция","seminar":"семинар","lab":"лабораторная","physical":"физкультура","exam":"экзамен","other":"занятие"}
@@ -44,7 +45,16 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
     else:
         for l in lessons:
             teacher = f" · {l.teacher}" if getattr(l, "teacher", "") else ""
-            lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {l.room} {l.campus}{teacher}")
+            room = getattr(l, "room", "") or ""
+            campus = getattr(l, "campus", "") or ""
+            if "(" in room or "кафедр" in campus.lower():
+                clean_room, detected_campus = split_location(room)
+                if detected_campus:
+                    room = clean_room
+                    if not campus or "кафедр" in campus.lower():
+                        campus = detected_campus
+            place = " ".join(x for x in (room, campus) if x)
+            lines.append(f"• {l.start_time}–{l.end_time} {l.subject} ({TYPES.get(l.lesson_type,l.lesson_type)}) {place}{teacher}")
     bag=set()
     for r in db.query(BagRule).filter_by(user_id=user.id, enabled=True).all():
         if r.match_type=="always" or any((r.match_type=="type" and l.lesson_type==r.match_value) or (r.match_type=="keyword" and r.match_value.lower() in l.subject.lower()) for l in lessons):
@@ -58,13 +68,25 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
     windows=[]
     for a,b in zip(lessons,lessons[1:]):
         mins=int((datetime.strptime(b.start_time,"%H:%M")-datetime.strptime(a.end_time,"%H:%M")).total_seconds()/60)
-        if mins<threshold: continue
-        line=f"{a.end_time}–{b.start_time} ({mins} мин.)"
         campus_key=resolve_campus(getattr(a,"room",""), getattr(a,"campus",""))
-        options=food_for_campus(campus_key, mins) if campus_key else []
-        if options:
-            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in options[:3])
+        options=window_food_options(campus_key, mins, threshold=threshold) if campus_key else {"mode":None,"places":[],"shops":[]}
+        # Короткие окна (< порога) показываем, только если в них есть куда сходить за перекусом.
+        if mins<threshold and not options.get("places"): continue
+        line=f"{a.end_time}–{b.start_time} ({mins} мин.)"
+        mode=options.get("mode")
+        places=options.get("places") or []
+        shops=options.get("shops") or []
+        if mode=="food" and places:
+            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
             line+=f"\n   🍽 Где поесть: {picks}"
+        elif mode=="both" and places and shops:
+            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
+            shop_picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in shops[:3])
+            line+=f"\n   ⏳ Времени не так уж и много — можно сходить покушать: {picks}"
+            line+=f"\n   🛒 Или просто сходить в магазин за перекусом: {shop_picks}"
+        elif mode=="shop" and places:
+            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
+            line+=f"\n   🛒 Магазины рядом: {picks}"
         windows.append(line)
     lines += ["", "🪟 Окна:", "• "+("\n• ".join(windows) if windows else "не обнаружены")]
     if lessons and include_departure:

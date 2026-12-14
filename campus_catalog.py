@@ -17,3 +17,28 @@ def resolve_campus(*texts):
 def campus_point(key):
     campus = CAMPUSES[key]
     return campus["lat"], campus["lon"]
+
+
+def split_location(location: str | None) -> tuple[str, str]:
+    """Разбирает строку аудитории ГУАП на (аудитория, корпус).
+
+    Поддерживает форматы:
+    - «52-35 (Б. Морская 67)» -> ("52-35", "Б. Морская, 67")
+    - «спортзал (Ленсовета 14)» -> ("спортзал", "Ленсовета, 14")
+    - «Б.Морская, 67 – 11-11» -> ("11-11", "Б. Морская, 67")
+    - «(вне сетки)» -> ("", "")
+
+    campus_name — каноническое имя из CAMPUSES или "" если корпус не распознан.
+    """
+    text = " ".join((location or "").split())
+    if not text:
+        return "", ""
+    key = resolve_campus(text)
+    campus_name = CAMPUSES[key]["name"] if key else ""
+    match = re.match(r"^(.*?)\s*\([^)]*\)\s*$", text)
+    if match:
+        return match.group(1).strip(), campus_name
+    parts = re.split(r"\s+[–—-]\s+", text)
+    if len(parts) >= 2:
+        return parts[-1].strip(), campus_name
+    return text, campus_name
