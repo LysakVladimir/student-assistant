@@ -189,9 +189,12 @@ async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
             })
             forecast.raise_for_status()
             data = forecast.json()
-    except Exception:
-        # HTTP client exceptions can embed the full URL, including private home coordinates.
-        logger.warning("Weather service unavailable")
+    except Exception as exc:
+        # Не логируем URL и координаты — только тип и короткую причину без приватных данных.
+        reason = type(exc).__name__
+        if isinstance(exc, httpx.HTTPStatusError):
+            reason = f"HTTP {exc.response.status_code}"
+        logger.warning("Weather service unavailable (%s)", reason)
         return {"available": False, "message": "Сервис погоды временно недоступен. Попробуйте позже."}
 
     cur = data.get("current", {})
