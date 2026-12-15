@@ -1,5 +1,7 @@
 import logging
 from datetime import date, datetime, timedelta
+import asyncio
+import time
 import httpx
 from sqlalchemy.orm import Session
 from .models import Lesson, BagRule, User, EstimatedRoute, ScheduleSuggestion
@@ -160,11 +162,36 @@ def weather_advice(temp, precipitation, wind, code) -> list[str]:
     if (wind or 0) >= 10: tips.append("Сильный ветер: капюшон или ветровка")
     return tips or ["Погода спокойная, специальной экипировки не нужно"]
 
+_WEATHER_CACHE: dict[str, tuple[float, dict]] = {}
+WEATHER_CACHE_SECONDS = 600.0  # 10 минут: Open-Meteo rate-limit по IP Render (600/мин)
+
+async def _get_with_retry(client: httpx.AsyncClient, url: str, params: dict) -> dict:
+    """GET с ретраем на 429/5xx и экспоненциальной паузой. Возвращает JSON."""
+    delay = 0.5
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        response = await client.get(url, params=params)
+        status = getattr(response, "status_code", None)
+        if status == 429 or (status is not None and status >= 500):
+            last_exc = httpx.HTTPStatusError(f"HTTP {status}", request=getattr(response, "request", None), response=response)
+            if attempt < 2:
+                await asyncio.sleep(delay)
+                delay *= 2
+                continue
+            break
+        response.raise_for_status()
+        return response.json()
+    raise last_exc if last_exc else RuntimeError("weather request failed")
+
 async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
     """Погода по городу из настроек: сейчас, по часам на ближайшие сутки и на 3 дня. Open-Meteo, ключ не нужен."""
     query = extract_city(user.home_address)  # город — первая часть адреса до запятой
     if not query:
         return {"available": False, "message": "Укажите домашний адрес в настройках: город первым, затем через запятую улицу и дом."}
+    cache_key = query.lower()
+    cached = _WEATHER_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < WEATHER_CACHE_SECONDS:
+        return cached[1]
     try:
         route = None
         if db is not None:
@@ -173,28 +200,29 @@ async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
             if route is not None:
                 place = {"latitude": route.home_lat, "longitude": route.home_lon, "name": query}
             else:
-                geo = await client.get("https://geocoding-api.open-meteo.com/v1/search",
-                                       params={"name": query, "count": 1, "language": "ru", "countryCode": "RU", "format": "json"})
-                geo.raise_for_status()
-                results = geo.json().get("results") or []
+                geo = await _get_with_retry(client, "https://geocoding-api.open-meteo.com/v1/search",
+                                            {"name": query, "count": 1, "language": "ru", "countryCode": "RU", "format": "json"})
+                results = geo.get("results") or []
                 if not results:
                     return {"available": False, "message": f"Не нашли город «{query}» в России. Город должен стоять первым в домашнем адресе, до первой запятой (например: Санкт-Петербург, ул. Типанова, д. 5А)."}
                 place = results[0]
-            forecast = await client.get("https://api.open-meteo.com/v1/forecast", params={
+            data = await _get_with_retry(client, "https://api.open-meteo.com/v1/forecast", {
                 "latitude": place["latitude"], "longitude": place["longitude"], "timezone": user.timezone or "Europe/Moscow",
                 "current": "temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,relative_humidity_2m",
                 "hourly": "temperature_2m,precipitation_probability,weather_code",
                 "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
                 "wind_speed_unit": "ms", "forecast_days": 3,
             })
-            forecast.raise_for_status()
-            data = forecast.json()
     except Exception as exc:
         # Не логируем URL и координаты — только тип и короткую причину без приватных данных.
         reason = type(exc).__name__
         if isinstance(exc, httpx.HTTPStatusError):
             reason = f"HTTP {exc.response.status_code}"
         logger.warning("Weather service unavailable (%s)", reason)
+        fallback = await _wttr_forecast(query, user.timezone or "Europe/Moscow")
+        if fallback is not None:
+            _WEATHER_CACHE[cache_key] = (time.monotonic(), fallback)
+            return fallback
         return {"available": False, "message": "Сервис погоды временно недоступен. Попробуйте позже."}
 
     cur = data.get("current", {})
@@ -216,7 +244,7 @@ async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
         days.append({"date": d, "weekday": WEEKDAYS_RU[dd.weekday()], "t_max": daily["temperature_2m_max"][i],
                      "t_min": daily["temperature_2m_min"][i], "precip_prob": daily["precipitation_probability_max"][i],
                      **weather_code_info(daily["weather_code"][i])})
-    return {
+    result = {
         "available": True, "place": place.get("name"), "region": place.get("admin1"), "time": cur.get("time"),
         "current": {"temperature": cur.get("temperature_2m"), "feels_like": cur.get("apparent_temperature"),
                     "precipitation": cur.get("precipitation"), "wind": cur.get("wind_speed_10m"),
@@ -224,6 +252,79 @@ async def get_weather_forecast(user: User, db: Session | None = None) -> dict:
         "advice": weather_advice(cur.get("temperature_2m"), cur.get("precipitation"), cur.get("wind_speed_10m"), code),
         "hours": hours[:8], "forecast_hours": hours, "days": days,
     }
+    _WEATHER_CACHE[cache_key] = (time.monotonic(), result)
+    return result
+
+
+# Коды погоды wttr.in (WorldWeatherOnline) — сводим к ближайшему WMO-коду для значков/советов.
+_WTTR_TO_WMO = {
+    1000: 0, 1135: 45, 1147: 48, 1003: 1, 1006: 3, 1009: 3,
+    1030: 45, 1063: 61, 1183: 61, 1150: 51, 1087: 95, 1153: 53, 1180: 61, 1186: 63,
+    1198: 56, 1207: 57, 1210: 71, 1213: 71, 1222: 73, 1225: 75, 1237: 77, 1240: 80,
+    1243: 81, 1246: 82, 1249: 85, 1252: 86, 1255: 85, 1258: 86, 1261: 71, 1264: 73,
+    1273: 95, 1276: 96, 1279: 71, 1282: 73,
+}
+
+
+async def _wttr_forecast(query: str, timezone_name: str) -> dict | None:
+    """Резервный прогноз через wttr.in (бесплатно, без ключа), если Open-Meteo отдаёт 429/ошибку.
+
+    Возвращает структуру, совместимую с get_weather_forecast, или None при сбое.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"https://wttr.in/{query}", params={"format": "j1", "lang": "ru"})
+            response.raise_for_status()
+            data = response.json()
+    except Exception:
+        return None
+    try:
+        cc = data["current_condition"][0]
+        days_raw = data.get("weather") or []
+        wttr_code = int(cc.get("weatherCode", 0))
+        wmo = _WTTR_TO_WMO.get(wttr_code, 3)
+        info = weather_code_info(wmo)
+        temperature = float(cc.get("temp_C", 0))
+        feels = float(cc.get("FeelsLikeC", temperature))
+        precip = float(cc.get("precipMM", 0))
+        wind_kmh = float(cc.get("windspeedKmph", 0))
+        wind_ms = round(wind_kmh / 3.6, 1)
+        humidity = int(float(cc.get("humidity", 0)))
+        hours = []
+        for day in days_raw[:1]:
+            for slot in day.get("hourly", [])[:8]:
+                h_code = int(slot.get("weatherCode", 0))
+                h_info = weather_code_info(_WTTR_TO_WMO.get(h_code, 3))
+                hour = int(slot.get("time", 0)) // 100
+                hours.append({
+                    "time": f"{hour:02d}:00",
+                    "at": f"{day.get('date','')}T{hour:02d}:00",
+                    "temperature": float(slot.get("tempC", 0)),
+                    "precip_prob": int(float(slot.get("chanceofrain", 0))),
+                    **h_info,
+                })
+        days = []
+        for day in days_raw[:3]:
+            slots = day.get("hourly") or []
+            mid = slots[min(4, len(slots) - 1)] if slots else {}
+            d_code = int(mid.get("weatherCode", 0))
+            days.append({
+                "date": day.get("date", ""),
+                "weekday": WEEKDAYS_RU[date.fromisoformat(day["date"]).weekday()] if day.get("date") else "",
+                "t_max": float(day.get("maxtempC", 0)),
+                "t_min": float(day.get("mintempC", 0)),
+                "precip_prob": int(float(mid.get("chanceofrain", 0))),
+                **weather_code_info(_WTTR_TO_WMO.get(d_code, 3)),
+            })
+        return {
+            "available": True, "source": "wttr.in", "place": query, "region": "", "time": None,
+            "current": {"temperature": temperature, "feels_like": feels, "precipitation": precip,
+                        "wind": wind_ms, "humidity": humidity, **info},
+            "advice": weather_advice(temperature, precip, wind_ms, wmo),
+            "hours": hours[:8], "forecast_hours": hours, "days": days,
+        }
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
 
 TRAVEL_NOTE = "Ориентировочное время в пути: {time} Актуальное время может отличаться."
 
