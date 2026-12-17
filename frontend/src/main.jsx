@@ -58,7 +58,18 @@ function App(){
    try { setErr(''); const [p,l,r,m,par,s]=await Promise.all([request('/api/plan?day='+day),request('/api/lessons'),request('/api/bag-rules'),request('/api/me'),request('/api/week-parity'),request('/api/schedule-suggestions')]); setPlan(p);setLessons(l);setRules(r);setMe(m);setParity(par.parity||'both');setScheduleSuggestions(s);setBagTaken(await request('/api/bag/taken?day='+p.date)); }
    catch(e){setErr(e.message+' — проверьте запуск backend и авторизацию Mini App.');}
  }
- useEffect(()=>{try{WebApp.ready();WebApp.expand();}catch{} refresh();},[day]);
+ function applyTelegramTheme(){
+   try {
+     const scheme = WebApp.colorScheme || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+     document.documentElement.dataset.theme = scheme;
+     const p = WebApp.themeParams || {};
+     const map = {bg_color:'--tg-theme-bg-color',secondary_bg_color:'--tg-theme-secondary-bg-color',text_color:'--tg-theme-text-color',hint_color:'--tg-theme-hint-color',button_color:'--tg-theme-button-color',button_text_color:'--tg-theme-button-text-color'};
+     for(const [k,v] of Object.entries(map)){ if(p[k]) document.documentElement.style.setProperty(v, p[k]); else document.documentElement.style.removeProperty(v); }
+     try { WebApp.setBackgroundColor && WebApp.setBackgroundColor(p.bg_color || (scheme==='dark' ? '#0f1115' : '#f4f6f9')); } catch {}
+     try { WebApp.setHeaderColor && WebApp.setHeaderColor(p.secondary_bg_color || p.bg_color || (scheme==='dark' ? '#1b1e24' : '#f4f6f9')); } catch {}
+   } catch {}
+ }
+ useEffect(()=>{try{WebApp.ready();WebApp.expand();applyTelegramTheme();WebApp.onEvent && WebApp.onEvent('themeChanged', applyTelegramTheme);}catch{} refresh(); return ()=>{try{WebApp.offEvent && WebApp.offEvent('themeChanged', applyTelegramTheme);}catch{}};},[day]);
  async function loadWeather(){setWeatherLoading(true);try{setErr('');setWeather(await request('/api/weather'));}catch(e){setErr(e.message)}finally{setWeatherLoading(false)}}
  useEffect(()=>{if(tab==='weather')loadWeather();},[tab]);
  async function loadAgent(){try{const [c,f,m,s]=await Promise.all([request('/api/agent/chats'),request('/api/agent/facts'),request('/api/agent/monitors'),request('/api/agent/ai-settings')]);setAgentChats(c);setFacts(f);setMonitors(m);setAiSettings(s)}catch(e){setErr(e.message)}}
@@ -89,7 +100,7 @@ function App(){
  return <main>
   <header><div className="logo">🎓 StudyPilot</div><div className="sub">Твой учебный день под контролем</div></header>
   <nav>{[['plan','План'],['schedule','Расписание'],['weather','Погода'],['bag','Рюкзак'],['agent','AI'],['settings','Настройки']].map(([id,label])=><button className={tab===id?'active':''} onClick={()=>setTab(id)} key={id}>{label}</button>)}</nav>
-  {err&&<div className="alert" style={{color:'#c0392b',fontWeight:600,padding:'10px',background:'#fdecea',borderRadius:'8px',margin:'10px 0'}}>{err}</div>}
+  {err&&<div className="alert">{err}</div>}
   {tab==='plan'&&<section><div className="row"><h2>План дня</h2><select value={day} onChange={e=>setDay(e.target.value)}><option value="today">Сегодня</option><option value="tomorrow">Завтра</option></select></div>
     {plan&&<><p className="muted">{plan.weekday} · {plan.date}</p><div className="hero"><span>🚪 Рекомендуемое время выхода</span><strong>{plan.departure_time||'—:—'}</strong><small>{plan.travel_text||plan.travel_fallback_text}</small></div>
     {plan.weather&&<p className="hint">{plan.weather.available?`Погода к выходу: ${plan.weather.label||'прогноз'}, осадки ${plan.weather.precip_prob}%. Погодный запас: ${plan.weather_adjustment_minutes} мин.`:plan.weather.message}</p>}
