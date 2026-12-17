@@ -25,7 +25,9 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:-studypilot_dev_password}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4
+      # Если в .env задан DATABASE_URL (например, общая Postgres на Render) — используем его,
+      # иначе локальная MySQL. Иначе бот и Mini App читают/пишут разные базы.
+      DATABASE_URL: ${DATABASE_URL:-mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:-studypilot_dev_password}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4}
       GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
     ports:
       - "8000:8000"
@@ -49,7 +51,7 @@ services:
       WEBAPP_URL: ${WEBAPP_URL:-}
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?Set INTERNAL_API_TOKEN in .env}
       APP_SECRET: ${APP_SECRET:?Set APP_SECRET in .env}
-      DATABASE_URL: mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:-studypilot_dev_password}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4
+      DATABASE_URL: ${DATABASE_URL:-mysql+pymysql://${MYSQL_USER:-studypilot}:${MYSQL_PASSWORD:-studypilot_dev_password}@mysql:3306/${MYSQL_DATABASE:-studypilot}?charset=utf8mb4}
       API_BASE_URL: http://backend:8000
       GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
       MAX_ATTACHMENT_BYTES: ${MAX_ATTACHMENT_BYTES:-10485760}
