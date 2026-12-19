@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.db import Base
-from backend.app.models import AnalysisQueue, ChatAccess, ChatMessage, MemoryFact, MonitorRule, TelegramChat, User
+from backend.app.models import AgentConversation, AnalysisQueue, ChatAccess, ChatMessage, MemoryFact, MonitorRule, TelegramChat, User
 from backend.app import agent, memory
 
 
@@ -158,3 +158,45 @@ def test_requested_unauthorized_chat_never_falls_back_to_other_access(monkeypatc
     result = asyncio.run(agent.agent_reply(db, alice, "Что обсуждали в группе?", [private.id]))
     assert result["error"] == "chat_access_denied"
     assert result["sources"] == []
+
+
+def test_short_day_followups_route_to_plan_and_clothing_to_weather():
+    for query in ("А завтра?", "А сегодня?", "Сегодня", "Завтра", "СПАСИБО!!! А завтра?", "а в понедельник?"):
+        assert agent.classify_intent(query) == "plan", query
+    assert agent.classify_intent("спасибо") == "conversation"
+    assert agent.classify_intent("Как дела?") == "conversation"
+    assert agent.classify_intent("Сегодня в шортах тепло будет?") == "weather"
+    assert agent.classify_intent("На улице холодно, куртку надеть?") == "weather"
+
+
+def test_followup_after_plan_uses_schedule_and_is_stored_in_history(monkeypatch):
+    db = session(); alice, _, _, _ = seed(db)
+    from datetime import date, timedelta
+    from backend.app.models import Lesson
+    today = date.today()
+    db.add(Lesson(user_id=alice.id, subject="Матан", weekday=today.weekday(), start_time="09:00", end_time="10:30",
+                  room="52-35 (Б. Морская 67)", campus="", week_parity="both", active=True))
+    db.add(Lesson(user_id=alice.id, subject="Физика", weekday=(today + timedelta(days=1)).weekday(), start_time="11:10",
+                  end_time="12:40", room="52-35 (Б. Морская 67)", campus="", week_parity="both", active=True))
+    db.commit()
+    async def fail_chat(*args, **kwargs):
+        raise AssertionError("детерминированный маршрут не должен вызывать LLM")
+    monkeypatch.setattr(agent.ai_runtime, "chat", fail_chat)
+    first = asyncio.run(agent.agent_reply(db, alice, "какие пары сегодня"))
+    follow = asyncio.run(agent.agent_reply(db, alice, "А завтра?"))
+    assert first["used_llm"] is False and first["tools"] == ["get_plan"]
+    assert follow["used_llm"] is False and follow["tools"] == ["get_plan"]
+    assert "Матан" in first["answer"] and "Физика" in follow["answer"]
+    history = db.query(AgentConversation).filter_by(user_id=alice.id).order_by(AgentConversation.id).all()
+    assert [row.content for row in history][-4:] == ["какие пары сегодня", first["answer"], "А завтра?", follow["answer"]]
+
+
+def test_weather_question_after_weather_is_answered_without_llm(monkeypatch):
+    db = session(); alice, _, _, _ = seed(db)
+    async def fake_weather(user, db=None):
+        return {"available": True, "place": "Санкт-Петербург", "current": {"label": "Мороз", "temperature": -4, "feels_like": -9},
+                "advice": ["Мороз: тёплая куртка, шапка и перчатки"]}
+    monkeypatch.setattr(agent, "get_weather_forecast", fake_weather)
+    result = asyncio.run(agent.agent_reply(db, alice, "Сегодня в шортах тепло будет?"))
+    assert result["used_llm"] is False and result["tools"] == ["get_weather"]
+    assert "Мороз" in result["answer"] and "куртка" in result["answer"]

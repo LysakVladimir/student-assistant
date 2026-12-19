@@ -37,6 +37,19 @@ MEMORY_WORDS = (
     "кто отвечает", "кто должен", "когда и где", "как менял",
 )
 WEEKDAY_WORDS = ("понедельник", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресен")
+# Короткие реплики-продолжения: «А завтра?», «Сегодня», «Завтра», «а в понедельник?»
+_DAY_STEMS = ("понедель", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресен", "сегодня", "завтра", "послезавтра")
+_FILLER_WORDS = {"а", "и", "ну", "в", "во", "на", "да", "же", "ли", "спасибо", "пожалуйста", "хорошо", "ок", "окей",
+                 "ясно", "понятно", "ладно", "тогда", "вот", "как", "там", "ещё", "еще"}
+# Бытовые вопросы про погоду/одежду: «Сегодня в шортах тепло будет?»
+_CLOTHING_WORDS = ("тепло", "холодно", "жарко", "мороз", "шорт", "куртк", "одежд", "надеть", "одеть", "замерз",
+                   "промок", "ветровк", "шапк", "перчатк", "плащ", "свитер")
+
+
+def _day_only(message: str) -> bool:
+    """True, если реплика — только день (возможно с «а», «спасибо» и т.п.): «А завтра?», «Сегодня»."""
+    tokens = [t for t in re.findall(r"[a-zа-яё]+", message.lower()) if t not in _FILLER_WORDS]
+    return bool(tokens) and all(any(tok.startswith(stem) for stem in _DAY_STEMS) for tok in tokens)
 MEMORY_STATEMENT_WORDS = (
     "запомни", "зовут", "должен", "должна", "нужно сдать", "состоится",
     "переносится", "перенесли", "отмен", "работаем", "отвечает за",
@@ -58,8 +71,10 @@ def classify_intent(message: str, *, has_chat_access: bool = False, scoped_to_ch
         return "weather"
     plan_topic = any(word in low for word in PLAN_WORDS) or any(re.search(pattern, low) for pattern in PLAN_PATTERNS)
     day_plan = re.search(rf"\b{DAY_WORDS}\b.*\b{PLAN_TOPIC_WORDS}\b", low) or re.search(rf"\b{PLAN_TOPIC_WORDS}\b.*\b{DAY_WORDS}\b", low)
-    if plan_topic or day_plan:
+    if plan_topic or day_plan or _day_only(low):
         return "plan"
+    if any(word in low for word in _CLOTHING_WORDS) and not memory_signal:
+        return "weather"
     return "conversation"
 
 
@@ -75,13 +90,40 @@ async def agent_reply(db: Session, user: User, message: str, chat_ids: list[int]
     requested = chat_ids or []
     selected = list(set(allowed).intersection(requested)) if requested else allowed
     intent = classify_intent(message, has_chat_access=bool(selected), scoped_to_chat=bool(requested))
+    # «А сегодня?» после вопроса о погоде — это вопрос о погоде, а не о парах.
+    if intent == "plan" and _day_only(message) and not requested and _previous_topic_was_weather(db, user.id):
+        intent = "weather"
     if intent == "memory":
         return await _memory_reply(db, user, message, requested, detail)
     if intent == "plan":
-        return _plan_reply(db, user, message)
+        result = _plan_reply(db, user, message)
+        _save_turn(db, user, message, result["answer"])
+        return result
     if intent == "weather":
-        return await _weather_reply(user)
+        result = await _weather_reply(user)
+        _save_turn(db, user, message, result["answer"])
+        return result
     return await _conversation_reply(db, user, message, detail)
+
+
+def _previous_topic_was_weather(db: Session, user_id: int) -> bool:
+    """Смотрит последнюю реплику диалога: если это был ответ о погоде, короткий вопрос о дне относится к погоде."""
+    rows = db.query(AgentConversation).filter_by(user_id=user_id).order_by(AgentConversation.created_at.desc()).limit(4).all()
+    for row in rows:
+        if row.role == "assistant":
+            return "°C" in row.content or "ощущается" in row.content.lower()
+        if row.role == "user":
+            low = row.content.lower()
+            if any(word in low for word in WEATHER_WORDS) or any(word in low for word in _CLOTHING_WORDS):
+                return True
+    return False
+
+
+def _save_turn(db: Session, user: User, message: str, answer: str) -> None:
+    """Сохраняет обмен в историю диалога, чтобы следующие вопросы и LLM видели контекст."""
+    db.add(AgentConversation(user_id=user.id, role="user", content=message))
+    db.add(AgentConversation(user_id=user.id, role="assistant", content=answer[:4000]))
+    db.commit()
 
 
 async def _tool_reply(db: Session, user: User, message: str) -> dict:
@@ -180,8 +222,10 @@ def _conversation_history(db: Session, user_id: int, limit: int = 10) -> list[di
 
 async def _conversation_reply(db: Session, user: User, message: str, detail: str) -> dict:
     messages = [{"role": "system", "content": (
-        "Ты StudyPilot, обычный полезный AI-ассистент для студента. Отвечай по существу на свободные вопросы. "
-        "Не подменяй ответ расписанием и не утверждай, что знаешь факты из групп, если они не переданы в контексте. "
+        "Ты StudyPilot, полезный AI-ассистент для студента. Отвечай по существу на свободные вопросы. "
+        "Вопросы о парах, расписании и погоде обрабатывает отдельный модуль с доступом к данным студента; "
+        "не утверждай, что у тебя нет доступа к расписанию или погоде. Если в предыдущих репликах уже был ответ "
+        "с расписанием или погодой, опирайся на него. Не выдумывай факты из групп, если они не переданы в контексте. "
         "Учитывай предыдущие реплики. Пиши обычным текстом без Markdown-разметки."
     )}, *_conversation_history(db, user.id), {"role": "user", "content": message}]
     complex_query = detail == "detailed" or len(message) > 220 or any(x in message.lower() for x in ("сравни", "проанализируй", "гибрид", "аргумент", "объясни подробно"))

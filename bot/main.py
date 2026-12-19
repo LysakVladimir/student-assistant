@@ -571,10 +571,14 @@ async def natural_language(message: Message):
         answer = result["answer"]
         links = [s.get("link") for s in result.get("sources", []) if s.get("link")]
         if links: answer += "\n\nИсточники:\n" + "\n".join(dict.fromkeys(links[:5]))
-        await message.answer(telegram_plain_text(answer)[:4000])
     except Exception:
         log.exception("Ошибка AI-агента")
-        await message.answer("AI-агент временно недоступен. Проверьте backend и настройку APP_SECRET; команды расписания продолжают работать.")
+        answer = "AI-агент временно недоступен. Проверьте backend и настройку APP_SECRET; команды расписания продолжают работать."
+    # Отправка ответа отдельно от вызова backend: сетевой сбой Telegram не должен маскироваться под «AI недоступен».
+    try:
+        await message.answer(telegram_plain_text(answer)[:4000])
+    except Exception:
+        log.exception("Не удалось отправить ответ AI-агента")
 
 async def send_due_digests(bot: Bot):
     now = datetime.now()
