@@ -86,6 +86,24 @@ def test_real_failure_queries_are_routed_without_forced_tools():
     assert agent.classify_intent("Что такое рекурсия?", has_chat_access=True, scoped_to_chat=True) == "conversation"
 
 
+def test_schedule_questions_in_plural_and_any_word_order_route_to_plan():
+    for query in (
+        "какие пары сегодня",
+        "какие пары завтра",
+        "какие у меня пары",
+        "есть ли пары сегодня",
+        "какие пары в понедельник",
+        "во сколько выходить",
+        "во сколько первая пара",
+        "какая первая пара завтра",
+        "расписание на завтра",
+    ):
+        assert agent.classify_intent(query) == "plan", query
+    # «пары» отдельным словом: «пароль» и «парк» не должны уводить в план
+    assert agent.classify_intent("пароль от вайфая") == "conversation"
+    assert agent.classify_intent("что такое парк горького") == "conversation"
+
+
 def test_general_conversation_has_history_and_no_tools(monkeypatch):
     db = session(); alice, _, _, _ = seed(db)
     calls = []

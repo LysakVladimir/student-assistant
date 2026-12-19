@@ -24,7 +24,11 @@ from .agent_tools import TOOLS, execute_tool
 from .config import settings
 
 
-PLAN_WORDS = ("расписан", "пара", "заняти", "урок", "рюкзак", "взять с собой", "окно", "выйти", "маршрут", "опозд")
+PLAN_WORDS = ("расписан", "заняти", "урок", "рюкзак", "взять с собой", "окн", "выход", "выйти", "маршрут", "опозд")
+# «пара/пары/пару/паре» — отдельным словом, чтобы не срабатывало на «пароль», «парк» и т.п.
+PLAN_PATTERNS = (r"\bпар[аыуе]\b",)
+DAY_WORDS = r"(сегодня|завтра|понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскресен\w*)"
+PLAN_TOPIC_WORDS = r"(пар[аыуе]|заняти\w*|расписани\w*|расписан\w*|урок\w*)"
 WEATHER_WORDS = ("погод", "дожд", "снег", "температур", "зонт")
 MEMORY_WORDS = (
     "обсужд", "переписк", "поруч", "задач", "решил", "договор", "сообщени",
@@ -52,7 +56,9 @@ def classify_intent(message: str, *, has_chat_access: bool = False, scoped_to_ch
         return "memory"
     if any(word in low for word in WEATHER_WORDS) and not memory_signal:
         return "weather"
-    if any(word in low for word in PLAN_WORDS) or re.search(r"\b(сегодня|завтра)\b.*\b(пары|занятия|расписание)\b", low):
+    plan_topic = any(word in low for word in PLAN_WORDS) or any(re.search(pattern, low) for pattern in PLAN_PATTERNS)
+    day_plan = re.search(rf"\b{DAY_WORDS}\b.*\b{PLAN_TOPIC_WORDS}\b", low) or re.search(rf"\b{PLAN_TOPIC_WORDS}\b.*\b{DAY_WORDS}\b", low)
+    if plan_topic or day_plan:
         return "plan"
     return "conversation"
 
@@ -136,7 +142,7 @@ def _plan_reply(db: Session, user: User, message: str) -> dict:
         answer = "На этот день стоит взять: " + (", ".join(plan["bag"]) if plan["bag"] else "список пока пуст — добавьте правила в Mini App.")
     elif any(x in low for x in ("окно", "перерыв", "свобод")):
         answer = "Свободные окна: " + ("; ".join(f'{w["from"]}–{w["to"]} ({w["minutes"]} мин.)' for w in plan["windows"]) if plan["windows"] else "не обнаружены.")
-    elif any(x in low for x in ("выйти", "маршрут", "опозд", "дорог")):
+    elif any(x in low for x in ("выйти", "выход", "выходит", "маршрут", "опозд", "дорог")):
         answer = f'Рекомендованное время выхода: {plan["departure_time"]}.' if plan["departure_time"] else "На выбранный день занятия не добавлены."
         if plan["departure_time"] and plan.get("travel_text"):
             answer += "\n" + plan["travel_text"]
