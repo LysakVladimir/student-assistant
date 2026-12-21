@@ -903,8 +903,33 @@ async def run_analysis(bot: Bot):
                     await bot.send_message(AI_ADMIN_TELEGRAM_ID, "⚠️ Платный AI временно остановлен: исчерпан внешний/внутренний лимит, баланс или ключ недействителен. Сообщения продолжают сохраняться и остаются в очереди.")
     except Exception: log.exception("Ошибка пакетного анализа")
 
+async def _health_handler(reader, writer):
+    """Минимальный HTTP-ответ для health-check платформ (Back4app/Render и т.п.)."""
+    try:
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+async def start_health_server():
+    """Если платформа задала PORT, открываем HTTP-порт для health-check; бот работает через polling."""
+    port_raw = os.getenv("PORT", "").strip()
+    if not port_raw:
+        return None
+    server = await asyncio.start_server(_health_handler, "0.0.0.0", int(port_raw))
+    log.info("Health server: 0.0.0.0:%s", port_raw)
+    return server
+
 async def main():
     ensure_schema()
+    await start_health_server()
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
