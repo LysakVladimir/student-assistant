@@ -72,22 +72,30 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
         options=window_food_options(campus_key, mins, threshold=threshold) if campus_key else {"mode":None,"places":[],"shops":[]}
         # Короткие окна (< порога) показываем, только если в них есть куда сходить за перекусом.
         if mins<threshold and not options.get("places"): continue
-        line=f"{a.end_time}–{b.start_time} ({mins} мин.)"
-        mode=options.get("mode")
-        places=options.get("places") or []
-        shops=options.get("shops") or []
-        if mode=="food" and places:
-            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
-            line+=f"\n   🍽 Где поесть: {picks}"
-        elif mode=="both" and places and shops:
-            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
-            shop_picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in shops[:3])
-            line+=f"\n   ⏳ Времени не так уж и много: можно сходить покушать — {picks}; или в магазин за перекусом — {shop_picks}"
-        elif mode=="shop" and places:
-            picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
-            line+=f"\n   🛒 Магазины рядом: {picks}"
-        windows.append(line)
-    lines += ["", "🪟 Окна:", "• "+("\n• ".join(windows) if windows else "не обнаружены")]
+        windows.append({"mins": mins, "line": f"{a.end_time}–{b.start_time} ({mins} мин.)", "options": options})
+    # Подсказки «где поесть / магазин» показываем только для одного — самого большого окна.
+    best = max((w for w in windows if w["options"].get("mode") and w["options"].get("places")),
+               key=lambda w: w["mins"], default=None)
+    window_lines=[]
+    for w in windows:
+        line=w["line"]
+        if w is best:
+            options=w["options"]
+            mode=options.get("mode")
+            places=options.get("places") or []
+            shops=options.get("shops") or []
+            if mode=="food" and places:
+                picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
+                line+=f"\n   🍽 Где поесть: {picks}"
+            elif mode=="both" and places and shops:
+                picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
+                shop_picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in shops[:3])
+                line+=f"\n   ⏳ Времени не так уж и много: можно сходить покушать — {picks}; или в магазин за перекусом — {shop_picks}"
+            elif mode=="shop" and places:
+                picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
+                line+=f"\n   🛒 Магазины рядом: {picks}"
+        window_lines.append(line)
+    lines += ["", "🪟 Окна:", "• "+("\n• ".join(window_lines) if window_lines else "не обнаружены")]
     if lessons and include_departure:
         first=lessons[0]
         start=datetime.strptime(first.start_time,"%H:%M")

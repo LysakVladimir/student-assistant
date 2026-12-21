@@ -294,3 +294,43 @@ def test_bot_plan_offers_both_at_boundary_window():
     # Граничное окно — одна ситуация «покушать или магазин», без отдельного блока магазинов.
     assert "Магазины рядом" not in text
     assert text.count("Времени не так уж и много") == 1
+
+
+def test_bot_plan_shows_food_only_for_largest_window():
+    """Еда/магазины предлагаются только для одного — самого большого окна."""
+    sys.path.insert(0, str(ROOT / "bot"))
+    from plan import plan_text
+
+    class Query:
+        def __init__(self, rows): self.rows = rows
+        def filter_by(self, **kwargs): return self
+        def order_by(self, *args): return self
+        def all(self): return self.rows
+
+    lessons = [
+        SimpleNamespace(start_time="09:00", end_time="10:00", subject="Физика", lesson_type="lecture",
+                        room="Ленсовета 14", campus="", week_parity="both", teacher=""),
+        SimpleNamespace(start_time="10:30", end_time="11:30", subject="Химия", lesson_type="lecture",
+                        room="Ленсовета 14", campus="", week_parity="both", teacher=""),
+        SimpleNamespace(start_time="13:00", end_time="14:00", subject="Математика", lesson_type="lecture",
+                        room="Ленсовета 14", campus="", week_parity="both", teacher=""),
+    ]
+    user = SimpleNamespace(id=1, min_window_minutes=40, travel_minutes=30, buffer_minutes=10, prep_minutes=20,
+                           home_address="", travel_mode="public_transport")
+
+    class DB:
+        def query(self, model):
+            from app_models import Lesson
+            return Query(lessons if model is Lesson else [])
+
+    text = plan_text(DB(), user, target_date=__import__("datetime").date(2026, 12, 14), include_departure=False)
+    windows_text = text.split("🪟 Окна:", 1)[1]
+    assert "10:00–10:30 (30 мин.)" in windows_text
+    assert "11:30–13:00 (90 мин.)" in windows_text
+    # Подсказка о еде — только у самого большого окна.
+    assert windows_text.count("Где поесть") == 1
+    assert windows_text.count("Магазины рядом") == 0
+    short_block = windows_text.split("10:00–10:30 (30 мин.)", 1)[1].split("• 11:30", 1)[0]
+    assert "Где поесть" not in short_block and "Магазины рядом" not in short_block
+    long_block = windows_text.split("11:30–13:00 (90 мин.)", 1)[1]
+    assert "Где поесть" in long_block
