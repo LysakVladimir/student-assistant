@@ -291,3 +291,6 @@ def test_bot_plan_offers_both_at_boundary_window():
     assert "Времени не так уж и много" in text
     assert "можно сходить покушать" in text
     assert "магазин за перекусом" in text
+    # Граничное окно — одна ситуация «покушать или магазин», без отдельного блока магазинов.
+    assert "Магазины рядом" not in text
+    assert text.count("Времени не так уж и много") == 1

@@ -82,8 +82,7 @@ def plan_text(db, user, day="today", target_date=None, include_departure=True):
         elif mode=="both" and places and shops:
             picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
             shop_picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in shops[:3])
-            line+=f"\n   ⏳ Времени не так уж и много — можно сходить покушать: {picks}"
-            line+=f"\n   🛒 Или просто сходить в магазин за перекусом: {shop_picks}"
+            line+=f"\n   ⏳ Времени не так уж и много: можно сходить покушать — {picks}; или в магазин за перекусом — {shop_picks}"
         elif mode=="shop" and places:
             picks="; ".join(f"{p['name']} ({p['kind']}, {p['walk_minutes']} мин. пешком, {p['hours']})" for p in places[:3])
             line+=f"\n   🛒 Магазины рядом: {picks}"

@@ -47,7 +47,7 @@ async def check():
         def __init__(self): self.answers=[]
         async def answer(self,text,**kwargs): self.answers.append(text)
     call=Call();await main.departure_action(call)
-    assert "через 3 минуты" in call.answers[0]
+    assert "через 5 минут" in call.answers[0]
     with main.Session() as db:
         note=db.query(AgentNotification).filter_by(kind="study_departure").one()
         assert json.loads(note.content)["state"]=="snoozed"
@@ -58,7 +58,7 @@ async def check():
     before=len(bot.messages)
     await main.send_study_notifications(bot,datetime.now(timezone.utc))
     await main.send_study_notifications(bot,datetime.now(timezone.utc))
-    assert len(bot.messages)==before+1 and "Выходить скоро" in bot.messages[-1][1]
+    assert len(bot.messages)==before+1 and "Напоминание, отложенное на 5 мин." in bot.messages[-1][1]
 asyncio.run(check())
 '''
     result = subprocess.run([sys.executable,"-c",script],env=env,cwd=os.path.join(os.getcwd(),"bot"),capture_output=True,text=True)

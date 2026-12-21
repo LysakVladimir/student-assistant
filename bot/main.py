@@ -360,11 +360,13 @@ def location_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📍 Отправить мою геопозицию", request_location=True)]],
                                resize_keyboard=True, one_time_keyboard=True, input_field_placeholder="Или отправьте точку через 📎 → Геопозиция")
 
+SNOOZE_MINUTES = 5
+
 def departure_keyboard(day) -> InlineKeyboardMarkup:
     suffix = day.isoformat()
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Выхожу", callback_data=f"departure:leave:{suffix}"),
-        InlineKeyboardButton(text="Отложить на 3 минуты", callback_data=f"departure:snooze:{suffix}"),
+        InlineKeyboardButton(text=f"Отложить на {SNOOZE_MINUTES} минут", callback_data=f"departure:snooze:{suffix}"),
     ]])
 
 @router.callback_query(F.data.startswith("departure:"))
@@ -385,17 +387,19 @@ async def departure_action(call: CallbackQuery):
         except (ValueError, KeyError, TypeError):
             return await call.answer("Напоминание повреждено", show_alert=True)
         now = datetime.now(user_zone(user.timezone))
-        if state.get("state") != "pending" or now >= leave:
-            return await call.answer("Время действия истекло", show_alert=True)
+        # Отложить можно и повторно; «Выхожу» — из любого активного состояния напоминания.
+        if state.get("state") not in {"pending", "snoozed", "snoozed_sent"}:
+            return await call.answer("Напоминание уже обработано", show_alert=True)
         if action == "leave":
             state["state"] = "leaving"
             reply = "Хорошей дороги!"
-        elif action == "snooze" and now + timedelta(minutes=3) < leave:
+        elif action == "snooze":
             state["state"] = "snoozed"
-            state["snooze_until"] = (now + timedelta(minutes=3)).isoformat()
-            reply = "Напомню ещё раз через 3 минуты."
+            state["snooze_until"] = (now + timedelta(minutes=SNOOZE_MINUTES)).isoformat()
+            state["snooze_minutes"] = SNOOZE_MINUTES
+            reply = f"Напомню ещё раз через {SNOOZE_MINUTES} минут."
         else:
-            return await call.answer("Откладывать уже поздно", show_alert=True)
+            return await call.answer("Неверное действие", show_alert=True)
         note.content = json.dumps(state)
         db.commit()
     await call.answer(reply)
@@ -706,18 +710,30 @@ async def send_study_notifications(bot: Bot, now_utc=None):
             if departure_note:
                 try:
                     departure_state = json.loads(departure_note.content)
-                    reminder_at = datetime.fromisoformat(departure_state["snooze_until"])
-                    leave_at = datetime.fromisoformat(departure_state["leave"])
-                    if (departure_state.get("state") == "snoozed" and
-                            reminder_at <= now_utc.astimezone(user_zone(user.timezone)) < leave_at):
-                        await bot.send_message(user.telegram_id, "Выходить скоро. Проверьте вещи и отправляйтесь вовремя.")
-                        departure_state["state"] = "snoozed_sent"
-                        departure_note.content = json.dumps(departure_state)
-                        db.commit()
-                except (KeyError, TypeError, ValueError):
-                    log.warning("Invalid departure reminder state for user %s", user.id)
-                except Exception:
-                    log.exception("Snoozed departure reminder failed for user %s", user.id)
+                except (TypeError, ValueError):
+                    departure_state = None
+                    log.warning("Invalid departure reminder payload for user %s", user.id)
+                # Сначала проверяем состояние: у «pending» нет snooze_until, поэтому
+                # обращение к нему до этой проверки давало KeyError в каждом тике.
+                if isinstance(departure_state, dict) and departure_state.get("state") == "snoozed":
+                    try:
+                        now_local = now_utc.astimezone(user_zone(user.timezone))
+                        reminder_at = datetime.fromisoformat(departure_state["snooze_until"])
+                        leave_at = datetime.fromisoformat(departure_state["leave"])
+                        # Отправляем, даже если время выхода уже наступило: пользователь сам отложил напоминание.
+                        if reminder_at <= now_local < reminder_at + timedelta(minutes=120):
+                            snoozed_for = departure_state.get("snooze_minutes") or SNOOZE_MINUTES
+                            text = (f"⏰ Напоминание, отложенное на {snoozed_for} мин. "
+                                    f"Пора выходить: время выхода {leave_at:%H:%M}.")
+                            await bot.send_message(user.telegram_id, text, reply_markup=departure_keyboard(local_day))
+                            departure_state["state"] = "snoozed_sent"
+                            departure_state["snoozed_sent_at"] = now_local.isoformat()
+                            departure_note.content = json.dumps(departure_state)
+                            db.commit()
+                    except (KeyError, TypeError, ValueError):
+                        log.warning("Invalid departure reminder state for user %s", user.id)
+                    except Exception:
+                        log.exception("Snoozed departure reminder failed for user %s", user.id)
             for day in (local_day, local_day + timedelta(days=1)):
                 lesson = first_lesson(db, user, day)
                 if lesson is None:
